@@ -1,2 +1,2 @@
-python-telegram-bot[job-queue]==20.8
-aiosqlite==0.20.0
+aiogram>=3.7.0
+python-dotenv>=1.0.0
