@@ -1,716 +1,2931 @@
 import asyncio
+import csv
+import html
+import io
+import json
 import logging
 import os
 import re
-from datetime import datetime, time
+import secrets
+import sqlite3
 
-import aiosqlite
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
-from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    CallbackQueryHandler,
-    filters,
-    ContextTypes,
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest
 )
-from telegram.constants import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    BotCommand,
+    BufferedInputFile
+)
 
-# ===== Конфигурация =====
-BOT_TOKEN = "8675621032:AAHKU2EeS0GMw5eWCG8T-zMYYVv6vLvUiN0"
-DB_PATH = "bot_database.db"
+# ============================================
+# МИЛЛЕР STARS — НАСТРОЙКИ
+# ============================================
 
-CLICKER_COOLDOWN = 180
-CLICKER_REWARD = 0.20
+BASE_DIR = Path(__file__).resolve().parent
 
-REFERRAL_BONUS = 3.0
-OLD_FRIENDS_BONUS = 2.0
-DAILY_BIO_BONUS = 1.0
+load_dotenv(BASE_DIR / ".env")
 
-TOP_PRIZES = {
-    1: 200, 2: 100, 3: 50, 4: 40, 5: 35,
-    6: 30, 7: 25, 8: 20, 9: 15, 10: 10,
+TOKEN = os.getenv("BOT_TOKEN")
+
+ADMIN_ID = 7987319415
+
+SUPPORT = os.getenv(
+    "SUPPORT_USERNAME", ""
+).lstrip("@")
+
+# Реквизиты для оплаты
+SBER_PHONE = "+7 909 338 45 56"
+SBER_PHONE_RAW = "79093384556"
+
+# Цены (в копейках)
+STAR_PRICE = 150          # продажа: 1,50 ₽ за 1 звезду
+STAR_COST = 140           # себестоимость: 1,40 ₽ за 1 звезду (маржа 10 коп)
+MIN_STARS = 50
+MAX_STARS = 100000
+
+# Premium: цена продажи и себестоимость (копейки)
+PREMIUM = {
+    3: 115000,
+    6: 150000,
+    12: 255000
 }
 
-RESET_HOUR = 0
-RESET_MINUTE = 0
+PREMIUM_COST = {
+    3: 100000,   # себестоимость 3 мес — 1 000 ₽
+    6: 130000,   # 1 300 ₽
+    12: 220000   # 2 200 ₽
+}
 
-ADMIN_IDS = [8798104630, 5078387190]
+if not TOKEN:
+    raise ValueError(
+        "Не указан BOT_TOKEN в файле .env"
+    )
 
-def is_admin(user_id: int) -> bool:
-    return user_id in ADMIN_IDS
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+bot = Bot(
+    token=TOKEN,
+    default=DefaultBotProperties(
+        parse_mode=ParseMode.HTML
+    )
 )
-logger = logging.getLogger(__name__)
 
-# ===== БД =====
-async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute('''
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
-                username TEXT,
-                first_name TEXT,
-                balance REAL DEFAULT 0.0,
-                invited_by INTEGER,
-                total_invites INTEGER DEFAULT 0,
-                activated_count INTEGER DEFAULT 0,
-                daily_invites INTEGER DEFAULT 0,
-                last_click_time TEXT,
-                last_daily_bonus TEXT,
-                claimed_old_friends_bonus INTEGER DEFAULT 0
+dp = Dispatcher()
+
+dp.message.filter(
+    F.chat.type == "private"
+)
+
+dp.callback_query.filter(
+    F.message.chat.type == "private"
+)
+
+# ============================================
+# БАЗА ДАННЫХ
+# ============================================
+
+db = sqlite3.connect(
+    BASE_DIR / "miller_stars.db"
+)
+
+db.row_factory = sqlite3.Row
+
+db.execute("PRAGMA journal_mode=WAL")
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+)
+""")
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT UNIQUE NOT NULL,
+    user_id INTEGER NOT NULL,
+    username TEXT NOT NULL,
+    product TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    comment TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    admin_notified INTEGER DEFAULT 0,
+    user_notified INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+)
+""")
+
+db.commit()
+
+
+# ============================================
+# МИГРАЦИЯ / ПЕРЕСОЗДАНИЕ СТАРОЙ БД
+# ============================================
+
+def migrate_orders_table():
+    existing = {
+        row["name"]
+        for row in db.execute(
+            "PRAGMA table_info(orders)"
+        ).fetchall()
+    }
+
+    needed = {
+        "comment": "TEXT",
+        "admin_notified": "INTEGER DEFAULT 0",
+        "user_notified": "INTEGER DEFAULT 0",
+        "created_at": "TEXT DEFAULT CURRENT_TIMESTAMP",
+    }
+
+    for column, definition in needed.items():
+        if column not in existing:
+            try:
+                db.execute(
+                    f"ALTER TABLE orders "
+                    f"ADD COLUMN {column} {definition}"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+    db.commit()
+
+
+def rebuild_orders_table():
+    columns = {
+        row["name"]
+        for row in db.execute(
+            "PRAGMA table_info(orders)"
+        ).fetchall()
+    }
+
+    if "request_id" not in columns:
+        return
+
+    logging.info(
+        "Пересоздаём таблицу orders (убираем request_id)"
+    )
+
+    db.execute("ALTER TABLE orders RENAME TO orders_old")
+
+    db.execute("""
+    CREATE TABLE orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE NOT NULL,
+        user_id INTEGER NOT NULL,
+        username TEXT NOT NULL,
+        product TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        comment TEXT UNIQUE NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        admin_notified INTEGER DEFAULT 0,
+        user_notified INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    old_cols = {
+        row["name"]
+        for row in db.execute(
+            "PRAGMA table_info(orders_old)"
+        ).fetchall()
+    }
+
+    comment_expr = "comment" if "comment" in old_cols else "NULL"
+    status_expr = "status" if "status" in old_cols else "'error'"
+    admin_expr = "admin_notified" if "admin_notified" in old_cols else "0"
+    user_expr = "user_notified" if "user_notified" in old_cols else "0"
+    created_expr = (
+        "created_at" if "created_at" in old_cols
+        else "CURRENT_TIMESTAMP"
+    )
+
+    db.execute(f"""
+        INSERT INTO orders (
+            code, user_id, username, product, recipient,
+            amount, comment, status,
+            admin_notified, user_notified, created_at
+        )
+        SELECT
+            code, user_id, username, product, recipient,
+            amount, {comment_expr}, {status_expr},
+            {admin_expr}, {user_expr}, {created_expr}
+        FROM orders_old
+    """)
+
+    db.execute("DROP TABLE orders_old")
+    db.commit()
+
+
+migrate_orders_table()
+rebuild_orders_table()
+
+# ============================================
+# PREMIUM ЭМОДЗИ
+# ============================================
+
+EMOJI_FILE = BASE_DIR / "premium_emoji.json"
+
+EMOJI_NAMES = {
+    "💫": "Логотип",
+    "⭐": "Stars",
+    "💎": "Premium",
+    "🔥": "Выгода",
+    "💰": "Цена",
+    "👤": "Профиль",
+    "📦": "Заказы",
+    "🎁": "Подарок",
+    "✅": "Успешно",
+    "❌": "Отмена",
+    "⏳": "Ожидание",
+    "💬": "Поддержка",
+    "💙": "Сердце",
+    "🔔": "Уведомление",
+    "👑": "Админ",
+    "📊": "Статистика",
+    "⚡": "Скорость",
+    "🚀": "Ускорение",
+    "📖": "Информация",
+    "🧾": "Заказ",
+    "💳": "Оплата",
+    "🏠": "Меню",
+    "📅": "Дата",
+    "🔐": "Безопасность",
+    "👋": "Приветствие",
+    "🎨": "Оформление",
+    "🆔": "ID",
+    "✏️": "Изменить",
+    "🔄": "Проверка",
+    "🌟": "Звезда"
+}
+
+
+def load_emojis():
+    try:
+        data = json.loads(
+            EMOJI_FILE.read_text(
+                encoding="utf-8"
             )
-        ''')
-        await db.execute('''
-            CREATE TABLE IF NOT EXISTS promos (
-                code TEXT PRIMARY KEY,
-                stars REAL NOT NULL,
-                used_by TEXT DEFAULT ""
+        )
+
+        if isinstance(data, dict):
+            return {
+                key: str(value)
+                for key, value in data.items()
+                if key in EMOJI_NAMES
+                and str(value).isdigit()
+            }
+
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    return {}
+
+
+EMOJIS = load_emojis()
+
+
+def save_emojis():
+    EMOJI_FILE.write_text(
+        json.dumps(
+            EMOJIS,
+            ensure_ascii=False,
+            indent=4
+        ),
+        encoding="utf-8"
+    )
+
+
+def design(text):
+    for emoji, emoji_id in EMOJIS.items():
+
+        custom = (
+            f'<tg-emoji emoji-id="{emoji_id}">'
+            f'{emoji}</tg-emoji>'
+        )
+
+        text = text.replace(emoji, custom)
+
+    return text
+
+
+def plain_keyboard(markup):
+    if markup is None:
+        return None
+
+    rows = []
+
+    for row in markup.inline_keyboard:
+        new_row = []
+
+        for button in row:
+            data = button.model_dump(
+                exclude_none=True
             )
-        ''')
-        await db.commit()
 
-async def get_user(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)) as cursor:
-            return await cursor.fetchone()
+            data.pop("icon_custom_emoji_id", None)
+            data.pop("style", None)
 
-async def add_user(user_id, username, first_name, invited_by=None):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT OR IGNORE INTO users(user_id, username, first_name, balance, invited_by, total_invites, activated_count, daily_invites, claimed_old_friends_bonus) "
-            "VALUES(?,?,?,0.0,?,0,0,0,0)",
-            (user_id, username, first_name, invited_by)
+            new_row.append(
+                InlineKeyboardButton(**data)
+            )
+
+        rows.append(new_row)
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=rows
+    )
+
+
+async def send(chat_id, text, markup=None):
+    try:
+        return await bot.send_message(
+            chat_id,
+            design(text),
+            reply_markup=markup
         )
-        await db.commit()
 
-async def update_balance(user_id, delta):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (delta, user_id))
-        await db.commit()
-
-async def set_field(user_id, field, value):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(f"UPDATE users SET {field}=? WHERE user_id=?", (value, user_id))
-        await db.commit()
-
-async def increment_referral(referrer_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "UPDATE users SET total_invites = total_invites + 1, activated_count = activated_count + 1, daily_invites = daily_invites + 1 WHERE user_id=?",
-            (referrer_id,)
+    except TelegramBadRequest:
+        return await bot.send_message(
+            chat_id,
+            text,
+            reply_markup=plain_keyboard(markup)
         )
-        await db.commit()
 
-async def get_top10_daily():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT user_id, username, first_name, daily_invites FROM users WHERE daily_invites > 0 ORDER BY daily_invites DESC LIMIT 10"
-        ) as cursor:
-            return await cursor.fetchall()
 
-async def get_user_rank_daily(user_id):
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("SELECT daily_invites FROM users WHERE user_id=?", (user_id,))
-        row = await cursor.fetchone()
-        if not row or row[0] == 0:
-            return 0
-        user_invites = row[0]
-        cursor = await db.execute("SELECT COUNT(*) FROM users WHERE daily_invites > ?", (user_invites,))
-        count = await cursor.fetchone()
-        return count[0] + 1
-
-async def reset_daily_and_reward():
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT user_id, daily_invites FROM users WHERE daily_invites > 0 ORDER BY daily_invites DESC LIMIT 10"
+async def edit(call, text, markup=None):
+    try:
+        await call.message.edit_text(
+            design(text),
+            reply_markup=markup
         )
-        top = await cursor.fetchall()
-        prizes = {}
-        for idx, (uid, count) in enumerate(top, start=1):
-            if idx in TOP_PRIZES:
-                prizes[uid] = TOP_PRIZES[idx]
-        for uid, stars in prizes.items():
-            await db.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (stars, uid))
-        await db.execute("UPDATE users SET daily_invites = 0")
-        await db.commit()
-        return prizes
 
-# ===== Клавиатуры =====
-def main_keyboard():
-    return ReplyKeyboardMarkup(
-        [
-            ["✨ Кликер звёзд", "👤 Профиль"],
-            ["💰 Заработать звёзды", "💸 Вывод звёзд"],
-            ["📖 Инструкция", "🏆 Топ", "⭐ Отзывы"]
-        ],
-        resize_keyboard=True
-    )
+    except TelegramBadRequest as error:
 
-# ===== ВСЕ ОБРАБОТЧИКИ =====
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    logger.info(f"Команда /start от {update.effective_user.id}")
-    user = update.effective_user
-    user_id = user.id
-    args = context.args
-
-    referrer_id = None
-    if args and args[0].isdigit():
-        referrer_id = int(args[0])
-
-    existing = await get_user(user_id)
-    if not existing:
-        await add_user(user_id, user.username or "", user.first_name or "", referrer_id)
-        if referrer_id and referrer_id != user_id:
-            referrer = await get_user(referrer_id)
-            if referrer:
-                await increment_referral(referrer_id)
-                await update_balance(referrer_id, REFERRAL_BONUS)
-        welcome = (
-            "🌟 Привет! Я бот для заработка звёзд Telegram.\n"
-            "Используй кнопки меню, чтобы начать.\n\n"
-            "Кратко:\n"
-            "• Кликер – +0.20 ⭐ каждые 3 минуты\n"
-            "• Приглашай друзей – +3 ⭐ за каждого\n"
-            "• Топ 10 – призы до 200 ⭐ в конце дня\n"
-            "• Выводи звёзды на подарки\n"
-            "• Ежедневный бонус +1 ⭐ за ссылку в профиле\n\n"
-            "Удачи!"
-        )
-    else:
-        welcome = "👋 С возвращением! Используй кнопки меню."
-
-    await update.message.reply_text(welcome, parse_mode=ParseMode.MARKDOWN, reply_markup=main_keyboard())
-
-async def clicker_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user = await get_user(user_id)
-    if not user:
-        await update.message.reply_text("Сначала /start")
-        return
-    last_click = user[8]
-    now = datetime.utcnow()
-    if last_click:
-        last_dt = datetime.fromisoformat(last_click)
-        if (now - last_dt).total_seconds() < CLICKER_COOLDOWN:
-            remain = CLICKER_COOLDOWN - (now - last_dt).total_seconds()
-            m, s = int(remain // 60), int(remain % 60)
-            await update.message.reply_text(f"⏳ Подожди ещё {m} мин {s} сек до следующего клика.")
-            return
-    await update_balance(user_id, CLICKER_REWARD)
-    await set_field(user_id, "last_click_time", now.isoformat())
-    await update.message.reply_text(
-        f"✨ Клик успешен!\n\nВы получили *{CLICKER_REWARD:.2f} ⭐* за специальное задание.\n"
-        f"Твой баланс пополнен. Возвращайся через 3 минуты за новой наградой! 🚀",
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-async def profile_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user = await get_user(user_id)
-    if not user:
-        await update.message.reply_text("Сначала /start")
-        return
-    _, username, first_name, balance, _, total_inv, activated, daily_inv, *_ = user[:9]
-    display_name = first_name or username or "Пользователь"
-    text = (
-        f"👤 *Профиль*\n"
-        f"──────────────\n"
-        f"💬 Имя: {display_name}\n"
-        f"🆔 ID: `{user_id}`\n"
-        f"👤 Username: @{username if username else 'нет'}\n"
-        f"──────────────\n"
-        f"👥 Всего друзей: *{total_inv}*\n"
-        f"✅ Активировали бота: *{activated}*\n"
-        f"💰 Баланс: *{balance:.2f} ⭐*\n\n"
-        f"📌 Как получить ежедневный бонус?\n"
-        f"Добавь свою реферальную ссылку в описание профиля Telegram "
-        f"и получай *+{DAILY_BIO_BONUS:.0f} ⭐* каждый день.\n\n"
-        f"⬇️ Доступные действия:"
-    )
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎁 Ввести промокод", callback_data="promo")],
-        [InlineKeyboardButton("☀️ Ежедневный бонус", callback_data="daily_bonus")],
-        [InlineKeyboardButton("💸 Отправить звёзды другу", callback_data="send_stars")],
-        [InlineKeyboardButton("➕ +2⭐ за старых друзей", callback_data="old_friends")],
-    ])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-
-async def earn_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user = await get_user(user_id)
-    if not user:
-        await update.message.reply_text("Сначала /start")
-        return
-    bot_username = context.bot.username
-    ref_link = f"https://t.me/{bot_username}?start={user_id}"
-    text = (
-        "🚀 *Приглашай друзей и зарабатывай звёзды!*\n\n"
-        f"За каждого нового пользователя, который перешёл по твоей ссылке и активировал бота, "
-        f"ты получаешь *{REFERRAL_BONUS:.0f} ⭐*!\n\n"
-        "🔗 *Твоя личная ссылка (нажми, чтобы скопировать):*\n"
-        f"`{ref_link}`\n\n"
-        "📢 *Где и как распространять ссылку:*\n"
-        "• Отправь друзьям в личные сообщения\n"
-        "• Поделись в историях и каналах\n"
-        "• Оставь в комментариях и чатах\n"
-        "• Размести в социальных сетях (TikTok, Instagram, WhatsApp и др.)\n\n"
-        "💡 *Совет:* чем активнее ты приглашаешь, тем выше твой рейтинг в топе, "
-        "а значит, ты можешь получить ещё больше звёзд в конце дня!\n\n"
-        "❗️ Если у тебя уже есть друзья, которые давно пользуются ботом, "
-        "нажми кнопку ниже и получи бонус *+2⭐* за каждого старого друга."
-    )
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ +2⭐ за старых друзей", callback_data="old_friends")]
-    ])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-
-async def withdraw_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    user = await get_user(user_id)
-    if not user:
-        await update.message.reply_text("Сначала /start")
-        return
-    balance = user[3]
-    text = (
-        f"🎁 *Вывод звёзд на подарки*\n\n"
-        f"💰 Твой баланс: *{balance:.2f} ⭐*\n\n"
-        "📋 *Условие вывода:*\n"
-        "• Минимум 5 приглашённых друзей (активировавших бота)\n\n"
-        "✅ Вывод происходит мгновенно! Выбери желаемый подарок ниже:"
-    )
-    gifts = [
-        ("🧸 15⭐ – Мишка-сердце", "gift_15"),
-        ("🌹 25⭐ – Роза", "gift_25"),
-        ("🍾 50⭐ – Шампанское / Букет / Ракета / Торт", "gift_50"),
-        ("🏆 100⭐ – Кубок / Кольцо / Алмаз", "gift_100"),
-    ]
-    keyboard = InlineKeyboardMarkup([InlineKeyboardButton(name, callback_data=code) for name, code in gifts])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
-
-async def instruction_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "📖 *Инструкция по использованию бота*\n\n"
-        "1️⃣ *Кликер звёзд* – нажимай каждые 3 минуты и получай +0.20 ⭐.\n"
-        "2️⃣ *Заработок* – приглашай друзей по своей ссылке, получай +3 ⭐ за каждого.\n"
-        "3️⃣ *Топ* – чем больше друзей ты приведёшь за день, тем выше в топе. "
-        "В конце дня лучшие 10 получают призы от 10 до 200 ⭐.\n"
-        "4️⃣ *Вывод* – обменивай звёзды на реальные подарки Telegram.\n"
-        "5️⃣ *Бонусы* – добавляй ссылку в описание профиля и забирай +1 ⭐ ежедневно, "
-        "а также +2 ⭐ за каждого уже приглашённого друга (однократно).\n\n"
-        "🔥 *Совет:* активные участники зарабатывают больше! Приглашай как можно больше людей."
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
-
-async def top_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    top = await get_top10_daily()
-    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
-    if not top:
-        text = "🏆 *Топ 10 за сегодня*\n\nПока пусто. Будь первым, кто приведёт друзей!"
-    else:
-        lines = []
-        for i, (uid, uname, fname, invites) in enumerate(top):
-            name = fname or uname or f"ID{uid}"
-            lines.append(f"{medals[i]} {name} – {invites} друзей")
-        text = "🏆 *Топ 10 за сегодня*\n\n" + "\n".join(lines)
-
-    rank = await get_user_rank_daily(user_id)
-    if rank:
-        text += f"\n\n✨ *Твой рейтинг:* {rank}-е место!"
-    else:
-        text += "\n\n✨ Ты пока не в топе за сегодня. Приглашай больше друзей!"
-
-    prize_lines = []
-    for pos, stars in TOP_PRIZES.items():
-        medal = medals[pos-1] if pos <= 10 else f"{pos}."
-        prize_lines.append(f"{medal} – {stars} ⭐")
-    text += "\n\n🎁 *Награды за 1–10 места в конце дня:*\n" + "\n".join(prize_lines)
-
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
-
-async def reviews_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "⭐ *Отзывы о боте*\n\n"
-        "Читай отзывы наших пользователей и оставляй свой в канале:\n"
-        "👉 https://t.me/repa_yherova",
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-# ===== CALLBACK =====
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    user_id = query.from_user.id
-    data = query.data
-
-    context.user_data.pop("expecting_promo", None)
-    context.user_data.pop("expecting_transfer", None)
-
-    if data.startswith("admin_"):
-        if not is_admin(user_id):
-            await query.edit_message_text("⛔ Нет доступа.")
+        if "message is not modified" in str(error):
             return
 
-        if data == "admin_create_promo":
-            context.user_data["admin_action"] = "create_promo"
-            await query.edit_message_text("🎟 Введите промокод и звёзды в одном сообщении:\n`CODE 150` (например: WELCOME 150)")
-            return
-
-        elif data == "admin_list_promo":
-            async with aiosqlite.connect(DB_PATH) as db:
-                cursor = await db.execute("SELECT code, stars, used_by FROM promos")
-                promos = await cursor.fetchall()
-            if not promos:
-                text = "📋 Промокодов пока нет."
-            else:
-                lines = []
-                for code, stars, used_str in promos:
-                    used = len(used_str.split(",")) if used_str else 0
-                    lines.append(f"• `{code}` — {stars} ⭐ (использовано: {used})")
-                text = "📋 Список всех промокодов:\n\n" + "\n".join(lines)
-            await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN)
-            return
-
-        elif data == "admin_reset_daily":
-            await query.edit_message_text("⏳ Выполняется сброс топа и раздача призов...")
-            await reset_daily_and_reward()
-            await query.edit_message_text("✅ Топ сброшен! Призы разосланы.")
-
-        elif data == "admin_balance_menu":
-            context.user_data["admin_action"] = "balance_menu"
-            text = "💰 Выберите действие:"
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Добавить звёзды", callback_data="admin_add_balance")],
-                [InlineKeyboardButton("👀 Посмотреть баланс", callback_data="admin_view_balance")],
-                [InlineKeyboardButton("⬅ Назад", callback_data="admin_back")]
-            ])
-            await query.edit_message_text(text, reply_markup=keyboard)
-            return
-
-        elif data == "admin_myid":
-            await query.edit_message_text(f"🆔 Ваш ID: `{user_id}`")
-
-        elif data == "admin_exit":
-            await query.edit_message_text("👋 До свидания!", reply_markup=main_keyboard())
-
-        elif data == "admin_back":
-            await query.edit_message_text("👑 Админ-панель", reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Создать промокод", callback_data="admin_create_promo"),
-                 InlineKeyboardButton("📋 Промокоды", callback_data="admin_list_promo")],
-                [InlineKeyboardButton("🔄 Сбросить ТОП", callback_data="admin_reset_daily"),
-                 InlineKeyboardButton("💰 Баланс", callback_data="admin_balance_menu")]
-            ]))
-
-        elif data == "admin_add_balance":
-            context.user_data["admin_action"] = "add_balance"
-            await query.edit_message_text("💰 Добавление звёзд\n\nВведите в формате:\n`user_id сумма`\nПример: `1234567890 100.5`")
-            return
-
-        elif data == "admin_view_balance":
-            context.user_data["admin_action"] = "view_balance"
-            await query.edit_message_text("👀 Введите user_id:")
-            return
-
-    if data == "promo":
-        context.user_data["expecting_promo"] = True
-        await query.edit_message_text("🎟 Введи промокод (отправь текстовым сообщением):")
-        return
-    elif data == "daily_bonus":
-        user = await get_user(user_id)
-        if not user:
-            await query.edit_message_text("Сначала /start")
-            return
-        last_str = user[9]
-        now = datetime.utcnow()
-        if last_str:
-            last_dt = datetime.fromisoformat(last_str)
-            if now.date() == last_dt.date():
-                await query.edit_message_text("☀️ Ты уже получал сегодняшний бонус. Возвращайся завтра!")
-                return
         try:
-            chat = await context.bot.get_chat(user_id)
-            bio = chat.bio or ""
-        except Exception:
-            bio = ""
-        bot_username = context.bot.username
-        ref_link = f"https://t.me/{bot_username}?start={user_id}"
-        if ref_link in bio:
-            await update_balance(user_id, DAILY_BIO_BONUS)
-            await set_field(user_id, "last_daily_bonus", now.isoformat())
-            await query.edit_message_text(f"✅ *Бонус зачислен!* +{DAILY_BIO_BONUS:.0f} ⭐")
+            await call.message.edit_text(
+                text,
+                reply_markup=plain_keyboard(markup)
+            )
+
+        except TelegramBadRequest:
+            await send(
+                call.from_user.id,
+                text,
+                markup
+            )
+
+
+# ============================================
+# СОСТОЯНИЯ
+# ============================================
+
+class Order(StatesGroup):
+    amount = State()
+    recipient = State()
+    confirm = State()
+
+
+class Payment(StatesGroup):
+    screenshot = State()
+
+
+class EmojiSetup(StatesGroup):
+    waiting = State()
+
+
+class AdminStates(StatesGroup):
+    broadcast = State()
+    find_order = State()
+
+
+# ============================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================
+
+def esc(value):
+    return html.escape(str(value))
+
+
+def money(value):
+    rubles, remainder = divmod(value, 100)
+
+    result = f"{rubles:,}".replace(",", " ")
+
+    if remainder:
+        result += f",{remainder:02d}"
+
+    return result
+
+
+def generate_code():
+    for _ in range(100):
+
+        code = str(
+            secrets.randbelow(900000) + 100000
+        )
+
+        exists = db.execute(
+            "SELECT 1 FROM orders WHERE code=?",
+            (code,)
+        ).fetchone()
+
+        if not exists:
+            return code
+
+    raise RuntimeError(
+        "Не удалось создать номер заказа"
+    )
+
+
+def generate_comment():
+    for _ in range(100):
+
+        comment = str(
+            secrets.randbelow(9000) + 1000
+        )
+
+        exists = db.execute(
+            "SELECT 1 FROM orders WHERE comment=?",
+            (comment,)
+        ).fetchone()
+
+        if not exists:
+            return comment
+
+    raise RuntimeError(
+        "Не удалось создать комментарий"
+    )
+
+
+def btn(text, data, emoji=None):
+
+    options = {
+        "text": text,
+        "callback_data": data
+    }
+
+    if emoji:
+
+        emoji_id = EMOJIS.get(emoji)
+
+        if (
+            emoji_id
+            and "icon_custom_emoji_id"
+            in InlineKeyboardButton.model_fields
+        ):
+            options["icon_custom_emoji_id"] = emoji_id
+
         else:
-            await query.edit_message_text(
-                "❌ Не удалось найти твою реферальную ссылку в описании профиля.\n"
-                "Добавь её и попробуй завтра.\n\n"
-                f"Твоя ссылка: `{ref_link}`",
-                parse_mode=ParseMode.MARKDOWN
-            )
-        return
-    elif data == "send_stars":
-        context.user_data["expecting_transfer"] = True
-        await query.edit_message_text(
-            "💸 *Отправка звёзд другу*\n\n"
-            "Введи ID друга и сумму звёзд в формате:\n"
-            "`ID_друга КОЛИЧЕСТВО`\n\n"
-            "Пример: `12345678 10`",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-    elif data == "old_friends":
-        user = await get_user(user_id)
-        if not user:
-            await query.edit_message_text("Сначала /start")
-            return
-        if user[10]:
-            await query.edit_message_text("✅ Ты уже получал бонус за старых друзей.")
-            return
-        if user[5] == 0:
-            await query.edit_message_text("У тебя пока нет приглашённых друзей. Пригласи их и приходи снова!")
-            return
-        await update_balance(user_id, OLD_FRIENDS_BONUS)
-        await set_field(user_id, "claimed_old_friends_bonus", 1)
-        await query.edit_message_text(f"✅ *Бонус за старых друзей зачислен!* +{OLD_FRIENDS_BONUS:.0f} ⭐")
-        return
-    elif data.startswith("gift_"):
-        prices = {"gift_15": 15, "gift_25": 25, "gift_50": 50, "gift_100": 100}
-        price = prices.get(data)
-        if not price:
-            await query.edit_message_text("❌ Ошибка: неизвестный подарок.")
-            return
-        user = await get_user(user_id)
-        if not user:
-            await query.edit_message_text("Сначала /start")
-            return
-        if user[6] < 5:
-            await query.edit_message_text(
-                "❌ Условие не выполнено: необходимо минимум 5 активировавших бота друзей.\n"
-                f"У тебя пока {user[6]}."
-            )
-            return
-        if user[3] < price:
-            await query.edit_message_text(f"❌ Недостаточно звёзд. Нужно {price} ⭐, у тебя {user[3]:.2f}.")
-            return
-        try:
-            gifts = await context.bot.get_available_gifts()
-            matching = [g for g in gifts if g.total_amount == price]
-            if not matching:
-                await query.edit_message_text(f"❌ К сожалению, подарков стоимостью {price} ⭐ сейчас нет в наличии.")
-                return
-            gift = matching[0]
-            await update_balance(user_id, -price)
-            await context.bot.send_gift(
-                chat_id=user_id,
-                gift_id=gift.id,
-                text="🎁 Поздравляем! Это ваш подарок от бота!"
-            )
-            await query.edit_message_text(f"✅ *Подарок успешно отправлен!* Списано {price} ⭐.\nНаслаждайся! 🎉")
-        except Exception as e:
-            await update_balance(user_id, price)
-            await query.edit_message_text(f"❌ Не удалось отправить подарок: {e}")
+            options["text"] = f"{emoji} {text}"
 
-# ===== ОБРАБОТЧИК ТЕКСТА =====
-async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    user_id = update.effective_user.id
+    return InlineKeyboardButton(**options)
 
-    if context.user_data.get("admin_action") == "create_promo":
-        context.user_data.pop("admin_action")
-        try:
-            code, stars_str = text.split(maxsplit=1)
-            stars = float(stars_str)
-        except:
-            await update.message.reply_text("❌ Неверный формат. Используй: CODE 150")
-            return
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("INSERT OR REPLACE INTO promos(code, stars, used_by) VALUES(?,?,?)", (code.upper(), stars, ""))
-            await db.commit()
-        await update.message.reply_text(f"✅ Промокод *{code.upper()}* на *{stars} ⭐* создан!", parse_mode=ParseMode.MARKDOWN)
-        return
 
-    if context.user_data.get("admin_action") == "add_balance":
-        context.user_data.pop("admin_action")
-        parts = text.split(maxsplit=1)
-        if len(parts) != 2 or not parts[0].isdigit():
-            await update.message.reply_text("❌ Неверный формат. Используй: user_id сумма")
-            return
-        target_id = int(parts[0])
-        try:
-            amount = float(parts[1])
-        except ValueError:
-            await update.message.reply_text("❌ Сумма должна быть числом.")
-            return
-        await update_balance(target_id, amount)
-        await update.message.reply_text(f"✅ Админу добавлено {amount:.2f} ⭐ пользователю {target_id}")
-        return
-
-    if context.user_data.get("admin_action") == "view_balance":
-        context.user_data.pop("admin_action")
-        try:
-            target_id = int(text)
-        except ValueError:
-            await update.message.reply_text("❌ Введи число (user_id).")
-            return
-        user = await get_user(target_id)
-        if not user:
-            await update.message.reply_text("❌ Пользователь не найден.")
-            return
-        balance = user[3]
-        await update.message.reply_text(f"💰 Баланс пользователя {target_id}: *{balance:.2f} ⭐*", parse_mode=ParseMode.MARKDOWN)
-        return
-
-    if context.user_data.get("expecting_promo"):
-        context.user_data.pop("expecting_promo")
-        code = text.upper()
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("SELECT stars, used_by FROM promos WHERE code=?", (code,))
-            promo = await cursor.fetchone()
-            if not promo:
-                await update.message.reply_text("❌ Неверный промокод. Попробуйте ещё раз.")
-                return
-            stars, used_str = promo
-            used = used_str.split(",") if used_str else []
-            if str(user_id) in used:
-                await update.message.reply_text("❌ Вы уже использовали этот промокод.")
-                return
-            used.append(str(user_id))
-            await db.execute("UPDATE promos SET used_by=? WHERE code=?", (",".join(used), code))
-            await db.commit()
-        await update_balance(user_id, stars)
-        await update.message.reply_text(f"✅ *Промокод активирован!* +{stars:.0f} ⭐ зачислено на счёт.", parse_mode=ParseMode.MARKDOWN)
-        return
-
-    if context.user_data.get("expecting_transfer"):
-        context.user_data.pop("expecting_transfer")
-        parts = text.split()
-        if len(parts) != 2:
-            await update.message.reply_text("❌ Неверный формат. Укажите ID друга и сумму через пробел.\nПример: `12345678 10`")
-            return
-        if not parts[0].isdigit():
-            await update.message.reply_text("❌ ID должен быть числом.")
-            return
-        if not re.match(r'^\d+(\.\d+)?$', parts[1]):
-            await update.message.reply_text("❌ Сумма должна быть числом (целым или дробным).")
-            return
-        target_id = int(parts[0])
-        amount = float(parts[1])
-        if amount <= 0:
-            await update.message.reply_text("Сумма должна быть положительной.")
-            return
-        sender = await get_user(user_id)
-        if not sender:
-            await update.message.reply_text("Сначала /start")
-            return
-        if sender[3] < amount:
-            await update.message.reply_text("❌ Недостаточно звёзд на счету.")
-            return
-        target = await get_user(target_id)
-        if not target:
-            await update.message.reply_text("❌ Получатель с таким ID не найден в боте.")
-            return
-        await update_balance(user_id, -amount)
-        await update_balance(target_id, amount)
-        await update.message.reply_text(
-            f"✅ *Перевод выполнен!*\nПереведено {amount:.2f} ⭐ пользователю ID `{target_id}`.",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-
-    if text == "✨ Кликер звёзд":
-        await clicker_handler(update, context)
-    elif text == "👤 Профиль":
-        await profile_handler(update, context)
-    elif text == "💰 Заработать звёзды":
-        await earn_handler(update, context)
-    elif text == "💸 Вывод звёзд":
-        await withdraw_handler(update, context)
-    elif text == "📖 Инструкция":
-        await instruction_handler(update, context)
-    elif text == "🏆 Топ":
-        await top_handler(update, context)
-    elif text == "⭐ Отзывы":
-        await reviews_handler(update, context)
-    else:
-        await update.message.reply_text(
-            "🤔 Неизвестная команда. Используй кнопки меню для навигации.",
-            reply_markup=main_keyboard()
-        )
-
-# ===== АДМИН-ПАНЕЛЬ =====
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    logger.info(f"Команда /admin от {user_id} (is_admin={is_admin(user_id)})")
-
-    if not is_admin(user_id):
-        await update.message.reply_text(
-            f"⛔ У вас нет доступа к данной команде.\n\n"
-            f"Ваш ID: `{user_id}`\n"
-            f"Добавьте его в список ADMIN_IDS в файле bot.py и перезапустите бота.",
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-
-    text = (
-        "👑 *Админ-панель*\n\n"
-        "Выберите действие:"
+def kb(rows):
+    return InlineKeyboardMarkup(
+        inline_keyboard=rows
     )
-    keyboard = InlineKeyboardMarkup([
+
+
+def main_kb():
+    return kb([
         [
-            InlineKeyboardButton("➕ Создать промокод", callback_data="admin_create_promo"),
-            InlineKeyboardButton("📋 Промокоды", callback_data="admin_list_promo")
+            btn("Купить звёзды", "stars", "⭐"),
+            btn("Premium", "premium", "💎")
         ],
         [
-            InlineKeyboardButton("🔄 Сбросить ТОП", callback_data="admin_reset_daily"),
-            InlineKeyboardButton("💰 Баланс", callback_data="admin_balance_menu")
+            btn("Мой профиль", "profile", "👤"),
+            btn("Мои заказы", "orders", "📦")
         ],
         [
-            InlineKeyboardButton("👀 Мой ID", callback_data="admin_myid"),
-            InlineKeyboardButton("🚪 Выйти", callback_data="admin_exit")
+            btn("Поддержка", "support", "💬"),
+            btn("О сервисе", "info", "📖")
         ]
     ])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
-async def create_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await admin_panel(update, context)
 
-async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await admin_panel(update, context)
+def back_kb():
+    return kb([
+        [
+            btn("Главное меню", "home", "🏠")
+        ]
+    ])
 
-# ===== ЕЖЕДНЕВНЫЙ СБРОС =====
-async def daily_reset(context: ContextTypes.DEFAULT_TYPE):
-    prizes = await reset_daily_and_reward()
-    logger.info(f"Топ сброшен, награды: {prizes}")
 
-# ===== ГЛАВНАЯ ФУНКЦИЯ =====
-def main():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+def admin_order_kb(code):
+    return kb([
+        [
+            btn(
+                "Завершить заказ",
+                f"done:{code}",
+                "✅"
+            )
+        ],
+        [
+            btn(
+                "Отклонить",
+                f"reject:{code}",
+                "❌"
+            )
+        ]
+    ])
 
-    loop.run_until_complete(init_db())
 
-    app = Application.builder().token(BOT_TOKEN).build()
+def welcome(name):
+    return (
+        "💫 <b>Миллер Stars</b>\n\n"
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin_panel))
-    app.add_handler(CommandHandler("create_promo", create_promo))
-    app.add_handler(CommandHandler("myid", myid))
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message_handler))
+        f"👋 Привет, <b>{esc(name)}</b>!\n\n"
 
-    app.job_queue.run_daily(daily_reset, time=time(hour=RESET_HOUR, minute=RESET_MINUTE))
+        "Добро пожаловать в магазин "
+        "Telegram Stars и Premium.\n\n"
 
-    logger.info("Бот инициализирован и готов к работе")
+        "<blockquote>"
+        "⭐ <b>Telegram Stars</b>\n"
+        "От 75 ₽ за 50 звёзд\n\n"
 
-    webhook_url = os.getenv("WEBHOOK_URL")
-    if webhook_url:
-        loop.run_until_complete(app.bot.set_webhook(url=webhook_url))
-        port = int(os.getenv("PORT", 8080))
-        app.run_webhook(listen="0.0.0.0", port=port)
+        "💎 <b>Telegram Premium</b>\n"
+        "От 1 150 ₽ за подписку"
+        "</blockquote>\n\n"
+
+        "🎁 Для себя и в подарок друзьям.\n\n"
+
+        "💳 Оплата переводом на Сбер.\n\n"
+
+        "<b>Выберите интересующий раздел ↓</b>"
+    )
+
+
+# ============================================
+# ГЛАВНОЕ МЕНЮ
+# ============================================
+
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+
+    await state.clear()
+
+    db.execute(
+        """
+        INSERT INTO users(user_id, username)
+        VALUES (?, ?)
+        ON CONFLICT(user_id)
+        DO UPDATE SET username=excluded.username
+        """,
+        (
+            message.from_user.id,
+            message.from_user.username
+        )
+    )
+
+    db.commit()
+
+    await send(
+        message.chat.id,
+        welcome(message.from_user.first_name),
+        main_kb()
+    )
+
+
+@dp.callback_query(F.data == "home")
+async def home(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+        welcome(call.from_user.first_name),
+        main_kb()
+    )
+
+
+# ============================================
+# TELEGRAM STARS
+# ============================================
+
+@dp.callback_query(F.data == "stars")
+async def stars(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    amounts = [
+        50, 100,
+        150, 200,
+        250, 500,
+        1000, 2500,
+        5000, 10000
+    ]
+
+    rows = []
+
+    for i in range(0, len(amounts), 2):
+        rows.append([
+            btn(
+                f"{n} · {money(n * STAR_PRICE)} ₽",
+                f"star:{n}",
+                "⭐"
+            )
+            for n in amounts[i:i + 2]
+        ])
+
+    rows.append([
+        btn(
+            "Своё количество",
+            "custom",
+            "✏️"
+        )
+    ])
+
+    rows.append([
+        btn("Главное меню", "home", "🏠")
+    ])
+
+    await edit(
+        call,
+
+        "⭐ <b>Telegram Stars</b>\n\n"
+
+        "Откройте новые возможности Telegram.\n\n"
+
+        "<blockquote>"
+        "🎁 Подарки друзьям\n"
+        "💙 Поддержка авторов\n"
+        "🚀 Цифровые товары"
+        "</blockquote>\n\n"
+
+        "💰 Курс: <b>1 ⭐ = 1,50 ₽</b>\n"
+        "📦 Минимум: <b>50 звёзд</b>\n\n"
+
+        "<i>Выберите количество звёзд ↓</i>",
+
+        kb(rows)
+    )
+
+
+@dp.callback_query(F.data.startswith("star:"))
+async def select_star(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    raw = call.data.split(":")[1]
+
+    if not raw.isdigit():
+        await call.answer("Ошибка количества")
+        return
+
+    count = int(raw)
+
+    if not MIN_STARS <= count <= MAX_STARS:
+        await call.answer("Неверное количество")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    await state.update_data(
+        product=f"{count} Telegram Stars ⭐",
+        amount=count * STAR_PRICE
+    )
+
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
+
+
+@dp.callback_query(F.data == "custom")
+async def custom(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+    await state.set_state(Order.amount)
+
+    await edit(
+        call,
+
+        "✏️ <b>Своё количество</b>\n\n"
+
+        "<blockquote>"
+        "⭐ Минимум: 50\n"
+        "⭐ Максимум: 100 000\n"
+        "💰 Курс: 1,50 ₽"
+        "</blockquote>\n\n"
+
+        "Введите количество звёзд.\n\n"
+        "Например: <code>350</code>",
+
+        back_kb()
+    )
+
+
+# ============================================
+# TELEGRAM PREMIUM
+# ============================================
+
+@dp.callback_query(F.data == "premium")
+async def premium(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+
+        "💎 <b>Telegram Premium</b>\n\n"
+
+        "Откройте больше возможностей Telegram.\n\n"
+
+        "<blockquote>"
+        "⚡ Ускоренная загрузка файлов\n"
+        "🚀 Увеличенные лимиты\n"
+        "🎨 Эксклюзивные стикеры\n"
+        "💎 Значок Premium\n"
+        "🎁 Дополнительные возможности"
+        "</blockquote>\n\n"
+
+        "🔥 <b>Выгодное предложение</b>\n"
+        "12 месяцев — 212,50 ₽ в месяц.\n\n"
+
+        "<i>Выберите срок подписки ↓</i>",
+
+        kb([
+            [
+                btn(
+                    "3 месяца · 1 150 ₽",
+                    "prem:3",
+                    "💎"
+                )
+            ],
+            [
+                btn(
+                    "6 месяцев · 1 500 ₽",
+                    "prem:6",
+                    "💎"
+                )
+            ],
+            [
+                btn(
+                    "12 месяцев · 2 550 ₽",
+                    "prem:12",
+                    "🔥"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
+        ])
+    )
+
+
+@dp.callback_query(F.data.startswith("prem:"))
+async def select_premium(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    raw = call.data.split(":")[1]
+
+    if raw not in {"3", "6", "12"}:
+        await call.answer("Ошибка подписки")
+        return
+
+    months = int(raw)
+
+    await state.clear()
+    await call.answer()
+
+    await state.update_data(
+        product=f"Telegram Premium · {months} мес. 💎",
+        amount=PREMIUM[months]
+    )
+
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
+
+
+# ============================================
+# ВЫБОР ПОЛУЧАТЕЛЯ
+# ============================================
+
+async def ask_recipient(chat_id, state):
+
+    await state.set_state(Order.recipient)
+
+    data = await state.get_data()
+
+    await send(
+        chat_id,
+
+        "🎁 <b>Получатель заказа</b>\n\n"
+
+        "<blockquote>"
+        f"📦 {esc(data['product'])}\n"
+        f"💰 {money(data['amount'])} ₽"
+        "</blockquote>\n\n"
+
+        "Кому отправить покупку?\n\n"
+
+        "Введите <b>@username</b> получателя "
+        "или нажмите кнопку ниже.\n\n"
+
+        "<i>Пример: @username</i>",
+
+        kb([
+            [
+                btn("Купить себе", "myself", "👤")
+            ],
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
+    )
+
+
+@dp.callback_query(
+    Order.recipient,
+    F.data == "myself"
+)
+async def myself(call: CallbackQuery, state: FSMContext):
+
+    username = call.from_user.username
+
+    if not username:
+
+        await call.answer(
+            "Установите username в Telegram.",
+            show_alert=True
+        )
+        return
+
+    await call.answer()
+
+    await state.update_data(
+        recipient=f"@{username}"
+    )
+
+    await show_confirm(
+        call.from_user.id,
+        state
+    )
+
+
+# ============================================
+# ОФОРМЛЕНИЕ ЗАКАЗА
+# ============================================
+
+async def show_confirm(chat_id, state):
+
+    await state.set_state(Order.confirm)
+
+    data = await state.get_data()
+
+    await send(
+        chat_id,
+
+        "🧾 <b>Оформление заказа</b>\n\n"
+
+        "Проверьте данные перед оплатой.\n\n"
+
+        "<blockquote>"
+        "📦 <b>Товар</b>\n"
+        f"{esc(data['product'])}\n\n"
+
+        "👤 <b>Получатель</b>\n"
+        f"{esc(data['recipient'])}\n\n"
+
+        "💰 <b>Стоимость</b>\n"
+        f"{money(data['amount'])} ₽"
+        "</blockquote>\n\n"
+
+        "💳 <b>Способ оплаты</b>\n"
+        "Перевод на карту Сбербанка.\n\n"
+
+        "После нажатия кнопки бот выдаст "
+        "реквизиты и уникальный комментарий "
+        "к переводу.",
+
+        kb([
+            [
+                btn(
+                    "Перейти к оплате",
+                    "pay_sber",
+                    "💳"
+                )
+            ],
+            [
+                btn(
+                    "Изменить получателя",
+                    "change_user",
+                    "✏️"
+                )
+            ],
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
+    )
+
+
+@dp.callback_query(
+    Order.confirm,
+    F.data == "change_user"
+)
+async def change_user(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    await call.answer()
+
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
+
+
+# ============================================
+# ОПЛАТА ПЕРЕВОДОМ НА СБЕР
+# ============================================
+
+def payment_text(order):
+
+    return (
+        "💳 <b>Оплата переводом на Сбер</b>\n\n"
+
+        f"🧾 Номер заказа: <code>#{order['code']}</code>\n\n"
+
+        "<blockquote>"
+        f"📦 {esc(order['product'])}\n"
+        f"👤 {esc(order['recipient'])}\n"
+        f"💰 Сумма: {money(order['amount'])} ₽"
+        "</blockquote>\n\n"
+
+        "📱 <b>Номер получателя</b>\n"
+        f"<code>{SBER_PHONE}</code>\n\n"
+
+        "💬 <b>Комментарий к переводу</b>\n"
+        f"<code>{order['comment']}</code>\n\n"
+
+        "⚠️ <b>Важно:</b> обязательно укажите "
+        "комментарий <b>ровно этими цифрами</b> — "
+        "по нему администратор найдёт ваш платёж.\n\n"
+
+        "После перевода отправьте <b>скриншот</b> "
+        "чека в этот чат."
+    )
+
+
+def payment_kb():
+    return kb([
+        [
+            btn(
+                "Отправить скриншот",
+                "send_screenshot",
+                "📤"
+            )
+        ],
+        [
+            btn(
+                "Главное меню",
+                "home",
+                "🏠"
+            )
+        ]
+    ])
+
+
+@dp.callback_query(F.data == "pay_sber")
+async def pay_sber(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    data = await state.get_data()
+
+    if not data.get("product") or not data.get("amount"):
+        await call.answer(
+            "Заявка устарела. Начните заново.",
+            show_alert=True
+        )
+        return
+
+    user_id = call.from_user.id
+
+    active = db.execute(
+        """
+        SELECT COUNT(*) FROM orders
+        WHERE user_id=?
+        AND status IN ('waiting', 'processing')
+        """,
+        (user_id,)
+    ).fetchone()[0]
+
+    if active >= 3:
+        await call.answer(
+            "У вас уже есть 3 активных заказа.",
+            show_alert=True
+        )
+        return
+
+    code = generate_code()
+    comment = generate_comment()
+
+    username = (
+        f"@{call.from_user.username}"
+        if call.from_user.username
+        else "Без username"
+    )
+
+    db.execute(
+        """
+        INSERT INTO orders (
+            code,
+            user_id,
+            username,
+            product,
+            recipient,
+            amount,
+            comment,
+            status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting')
+        """,
+        (
+            code,
+            user_id,
+            username,
+            data["product"],
+            data["recipient"],
+            data["amount"],
+            comment
+        )
+    )
+
+    db.commit()
+
+    order = db.execute(
+        "SELECT * FROM orders WHERE code=?",
+        (code,)
+    ).fetchone()
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+        payment_text(order),
+        payment_kb()
+    )
+
+
+# ============================================
+# ПРИЁМ СКРИНШОТА
+# ============================================
+
+@dp.callback_query(F.data == "send_screenshot")
+async def ask_screenshot(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    await call.answer()
+    await state.set_state(Payment.screenshot)
+
+    await send(
+        call.from_user.id,
+
+        "📤 <b>Отправьте скриншот перевода</b>\n\n"
+
+        "Пришлите скриншот чека <b>одним "
+        "сообщением</b> (фото или документ).\n\n"
+
+        "⚠️ Без скриншота заказ не будет "
+        "передан администратору.",
+
+        kb([
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
+    )
+
+
+@dp.message(Payment.screenshot, F.photo | F.document)
+async def receive_screenshot(
+    message: Message,
+    state: FSMContext
+):
+
+    user_id = message.from_user.id
+
+    order = db.execute(
+        """
+        SELECT * FROM orders
+        WHERE user_id=? AND status='waiting'
+        ORDER BY id DESC LIMIT 1
+        """,
+        (user_id,)
+    ).fetchone()
+
+    if not order:
+
+        await state.clear()
+
+        await send(
+            message.chat.id,
+            "❌ Активный заказ не найден. "
+            "Оформите заказ заново.",
+            back_kb()
+        )
+        return
+
+    await state.clear()
+
+    admin_caption = (
+        f"💬 Комментарий: <code>{order['comment']}</code>\n"
+        f"🧾 Заказ: <code>#{order['code']}</code>\n"
+        f"💰 Сумма: {money(order['amount'])} ₽"
+    )
+
+    try:
+
+        if message.photo:
+            await bot.send_photo(
+                ADMIN_ID,
+                message.photo[-1].file_id,
+                caption=admin_caption,
+                reply_markup=admin_order_kb(order["code"])
+            )
+        else:
+            await bot.send_document(
+                ADMIN_ID,
+                message.document.file_id,
+                caption=admin_caption,
+                reply_markup=admin_order_kb(order["code"])
+            )
+
+    except TelegramAPIError:
+
+        logging.exception(
+            "Не удалось отправить скриншот админу"
+        )
+
+        await send(
+            message.chat.id,
+            "❌ Не удалось отправить скриншот. "
+            "Попробуйте ещё раз.",
+            back_kb()
+        )
+        return
+
+    db.execute(
+        """
+        UPDATE orders
+        SET status='processing',
+            admin_notified=1
+        WHERE code=?
+        """,
+        (order["code"],)
+    )
+
+    db.commit()
+
+    await send(
+        message.chat.id,
+
+        "✅ <b>Скриншот получен!</b>\n\n"
+
+        f"🧾 Заказ: <code>#{order['code']}</code>\n"
+        f"💬 Комментарий: <code>{order['comment']}</code>\n\n"
+
+        "⏳ Администратор проверит перевод "
+        "и выдаст заказ.\n\n"
+
+        "🔔 Ожидайте уведомления.",
+
+        kb([
+            [
+                btn("Мои заказы", "orders", "📦")
+            ],
+            [
+                btn("Главное меню", "home", "🏠")
+            ]
+        ])
+    )
+
+
+@dp.message(Payment.screenshot)
+async def screenshot_invalid(message: Message):
+    await send(
+        message.chat.id,
+
+        "❌ <b>Нужен скриншот</b>\n\n"
+
+        "Отправьте фото или документ "
+        "с чеком перевода.",
+
+        kb([
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
+    )
+
+
+# ============================================
+# АДМИН: ПОДТВЕРЖДЕНИЕ ЗАКАЗА
+# ============================================
+
+def admin_order_text(order):
+
+    return (
+        "🔔 <b>Заказ ожидает проверки</b>\n\n"
+
+        f"🧾 Заказ <code>#{order['code']}</code>\n\n"
+
+        "<blockquote>"
+        f"👤 Покупатель: {esc(order['username'])}\n"
+        f"🆔 <code>{order['user_id']}</code>\n\n"
+
+        f"📦 {esc(order['product'])}\n"
+        f"🎁 {esc(order['recipient'])}\n"
+        f"💰 {money(order['amount'])} ₽\n"
+        f"💬 Комментарий: <code>{order['comment']}</code>"
+        "</blockquote>\n\n"
+
+        "Проверьте поступление перевода "
+        "и нажмите кнопку ниже."
+    )
+
+
+@dp.callback_query(
+    F.data.startswith("done:")
+    | F.data.startswith("reject:")
+)
+async def process_order(call: CallbackQuery):
+
+    if call.from_user.id != ADMIN_ID:
+
+        await call.answer(
+            "Нет доступа",
+            show_alert=True
+        )
+        return
+
+    action, code = call.data.split(":", 1)
+
+    order = db.execute(
+        "SELECT * FROM orders WHERE code=?",
+        (code,)
+    ).fetchone()
+
+    if not order or order["status"] != "processing":
+
+        await call.answer(
+            "Заказ уже обработан.",
+            show_alert=True
+        )
+        return
+
+    if action == "done":
+
+        status = "done"
+        label = "✅ Заказ завершён"
+
     else:
-        app.run_polling()
+
+        status = "rejected"
+        label = "❌ Заказ отклонён"
+
+    result = db.execute(
+        """
+        UPDATE orders
+        SET status=?
+        WHERE code=? AND status='processing'
+        """,
+        (status, code)
+    )
+
+    db.commit()
+
+    if result.rowcount != 1:
+
+        await call.answer("Уже обработано")
+        return
+
+    await call.answer("Статус обновлён!")
+
+    await edit(
+        call,
+
+        f"<b>{label}</b>\n\n"
+
+        f"🧾 #{code}\n"
+        f"📦 {esc(order['product'])}\n"
+        f"👤 {esc(order['recipient'])}\n"
+        f"💰 {money(order['amount'])} ₽\n"
+        f"💬 {order['comment']}"
+    )
+
+    try:
+
+        await send(
+            order["user_id"],
+
+            f"<b>{label}</b>\n\n"
+
+            f"🧾 Номер: <code>#{code}</code>\n\n"
+
+            "<blockquote>"
+            f"📦 {esc(order['product'])}\n"
+            f"🎁 {esc(order['recipient'])}"
+            "</blockquote>\n\n"
+
+            "💙 Спасибо, что выбрали Миллер Stars!",
+
+            back_kb()
+        )
+
+    except TelegramAPIError:
+
+        await send(
+            ADMIN_ID,
+            "❌ Не удалось уведомить пользователя."
+        )
+
+
+# ============================================
+# ПРОФИЛЬ
+# ============================================
+
+@dp.callback_query(F.data == "profile")
+async def profile(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    uid = call.from_user.id
+
+    stats = db.execute(
+        """
+        SELECT
+            COUNT(*) AS total,
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing
+        FROM orders WHERE user_id=?
+        """,
+        (uid,)
+    ).fetchone()
+
+    await edit(
+        call,
+
+        "👤 <b>Личный кабинет</b>\n\n"
+
+        f"<b>{esc(call.from_user.full_name)}</b>\n"
+        f"🆔 <code>{uid}</code>\n\n"
+
+        "📊 <b>Ваша статистика</b>\n\n"
+
+        "<blockquote>"
+        f"📦 Всего заявок: {stats['total']}\n"
+        f"✅ Завершено: {stats['done']}\n"
+        f"⏳ В обработке: {stats['processing']}"
+        "</blockquote>\n\n"
+
+        "💙 Спасибо, что выбираете нас!",
+
+        kb([
+            [btn("История заказов", "orders", "📦")],
+            [btn("Поддержка", "support", "💬")],
+            [btn("Главное меню", "home", "🏠")]
+        ])
+    )
+
+
+# ============================================
+# ИСТОРИЯ ЗАКАЗОВ
+# ============================================
+
+@dp.callback_query(F.data == "orders")
+async def orders(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    rows = db.execute(
+        """
+        SELECT * FROM orders
+        WHERE user_id=?
+        ORDER BY id DESC LIMIT 10
+        """,
+        (call.from_user.id,)
+    ).fetchall()
+
+    statuses = {
+        "waiting": "💳 Ожидает оплаты",
+        "processing": "⏳ На проверке у админа",
+        "done": "✅ Выполнен",
+        "rejected": "❌ Отклонён"
+    }
+
+    text = "📦 <b>История заказов</b>\n\n"
+
+    buttons = []
+
+    if not rows:
+
+        text += (
+            "<blockquote>"
+            "У вас пока нет заказов."
+            "</blockquote>"
+        )
+
+    for order in rows:
+
+        text += (
+            f"<b>Заказ #{order['code']}</b>\n"
+
+            "<blockquote>"
+            f"{esc(order['product'])}\n"
+            f"👤 {esc(order['recipient'])}\n"
+            f"💰 {money(order['amount'])} ₽\n"
+            f"{statuses.get(order['status'], 'Неизвестно')}"
+            "</blockquote>\n\n"
+        )
+
+        if order["status"] == "waiting":
+
+            buttons.append([
+                btn(
+                    f"Оплатить #{order['code']}",
+                    f"invoice:{order['code']}",
+                    "💳"
+                )
+            ])
+
+    buttons.append([
+        btn("Главное меню", "home", "🏠")
+    ])
+
+    await edit(
+        call,
+        text,
+        kb(buttons)
+    )
+
+
+@dp.callback_query(F.data.startswith("invoice:"))
+async def open_invoice(call: CallbackQuery):
+
+    code = call.data.split(":")[1]
+
+    order = db.execute(
+        """
+        SELECT * FROM orders
+        WHERE code=? AND user_id=?
+        AND status='waiting'
+        """,
+        (code, call.from_user.id)
+    ).fetchone()
+
+    if not order:
+
+        await call.answer(
+            "Заказ уже недоступен.",
+            show_alert=True
+        )
+        return
+
+    await call.answer()
+
+    await edit(
+        call,
+        payment_text(order),
+        payment_kb()
+    )
+
+
+# ============================================
+# ПОДДЕРЖКА И ИНФОРМАЦИЯ
+# ============================================
+
+@dp.callback_query(F.data == "support")
+async def support(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    rows = []
+
+    if re.fullmatch(r"[A-Za-z0-9_]{4,32}", SUPPORT):
+
+        rows.append([
+            InlineKeyboardButton(
+                text="💬 Написать администратору",
+                url=f"https://t.me/{SUPPORT}"
+            )
+        ])
+
+    rows.append([
+        btn("Главное меню", "home", "🏠")
+    ])
+
+    await edit(
+        call,
+
+        "💬 <b>Служба поддержки</b>\n\n"
+
+        "Возникли вопросы по заказу?\n\n"
+
+        "<blockquote>"
+        "При обращении укажите номер заказа."
+        "</blockquote>\n\n"
+
+        "🔐 Никому не сообщайте пароли "
+        "и коды входа в Telegram.",
+
+        kb(rows)
+    )
+
+
+@dp.callback_query(F.data == "info")
+async def info(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+
+        "💫 <b>Миллер Stars</b>\n\n"
+
+        "<blockquote>"
+        "⭐ Звёзды от 50 шт.\n"
+        "💎 Premium от 3 месяцев\n"
+        "🎁 Покупки для друзей\n"
+        "💬 Поддержка пользователей"
+        "</blockquote>\n\n"
+
+        "💳 Оплата переводом на Сбер.\n\n"
+
+        "После перевода отправьте скриншот "
+        "с комментарием — администратор "
+        "проверит и выдаст заказ.",
+
+        back_kb()
+    )
+
+
+# ============================================
+# АДМИН-ПАНЕЛЬ (РАСШИРЕННАЯ)
+# ============================================
+
+def admin_menu():
+    return kb([
+        [
+            btn("Оборот", "admin_turnover", "📊"),
+            btn("Выручка", "admin_profit", "💰")
+        ],
+        [
+            btn("Активные заказы", "admin_orders", "📦"),
+            btn("Ожидающие", "admin_pending", "⏳")
+        ],
+        [
+            btn("Пользователи", "admin_users", "👥"),
+            btn("Найти заказ", "admin_find", "🔎")
+        ],
+        [
+            btn("Экспорт CSV", "admin_export", "📋"),
+            btn("Рассылка", "admin_broadcast", "📢")
+        ],
+        [
+            btn("Очистить отклонённые", "admin_cleanup", "🗑")
+        ],
+        [
+            btn("Premium-эмодзи", "admin_emoji", "🎨"),
+            btn("Предпросмотр", "emoji_preview", "💫")
+        ],
+        [
+            btn("Главное меню", "home", "🏠")
+        ]
+    ])
+
+
+def period_filter_sql(period):
+    """Возвращает SQL-условие по created_at для периода."""
+    now = datetime.utcnow()
+
+    if period == "day":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif period == "month":
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif period == "year":
+        start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    else:  # all
+        return "", ()
+
+    return "AND created_at >= ?", (start.strftime("%Y-%m-%d %H:%M:%S"),)
+
+
+def period_label(period):
+    return {
+        "day": "за день",
+        "month": "за месяц",
+        "year": "за год",
+        "all": "за всё время"
+    }.get(period, "")
+
+
+def calc_turnover(period):
+    """Оборот = сумма amount всех done-заказов за период."""
+    cond, params = period_filter_sql(period)
+
+    row = db.execute(
+        f"""
+        SELECT
+            COUNT(*) AS cnt,
+            COALESCE(SUM(amount), 0) AS total
+        FROM orders
+        WHERE status='done' {cond}
+        """,
+        params
+    ).fetchone()
+
+    return row["cnt"], row["total"]
+
+
+def calc_profit(period):
+    """
+    Выручка = (сумма продаж) - (себестоимость).
+    Для Stars: маржа = STAR_PRICE - STAR_COST за каждую звезду.
+    Для Premium: маржа = PREMIUM[m] - PREMIUM_COST[m].
+    """
+    cond, params = period_filter_sql(period)
+
+    rows = db.execute(
+        f"""
+        SELECT product, amount
+        FROM orders
+        WHERE status='done' {cond}
+        """,
+        params
+    ).fetchall()
+
+    revenue = 0
+    cost = 0
+    stars_count = 0
+    premium_count = 0
+
+    for row in rows:
+        product = row["product"] or ""
+        amount = row["amount"] or 0
+
+        if "Telegram Stars" in product:
+            m = re.search(r"(\d+)\s*Telegram Stars", product)
+            if m:
+                stars = int(m.group(1))
+                stars_count += stars
+                revenue += amount
+                cost += stars * STAR_COST
+        elif "Telegram Premium" in product:
+            m = re.search(r"(\d+)\s*мес", product)
+            if m:
+                months = int(m.group(1))
+                premium_count += 1
+                revenue += amount
+                cost += PREMIUM_COST.get(months, 0)
+
+    return {
+        "revenue": revenue,
+        "cost": cost,
+        "profit": revenue - cost,
+        "stars": stars_count,
+        "premium": premium_count,
+        "orders": len(rows)
+    }
+
+
+def admin_turnover_kb():
+    return kb([
+        [
+            btn("День", "turnover:day", "📅"),
+            btn("Месяц", "turnover:month", "📅")
+        ],
+        [
+            btn("Год", "turnover:year", "📅"),
+            btn("Всё время", "turnover:all", "📅")
+        ],
+        [
+            btn("Назад", "admin_menu", "⬅️")
+        ]
+    ])
+
+
+def admin_profit_kb():
+    return kb([
+        [
+            btn("День", "profit:day", "📅"),
+            btn("Месяц", "profit:month", "📅")
+        ],
+        [
+            btn("Год", "profit:year", "📅"),
+            btn("Всё время", "profit:all", "📅")
+        ],
+        [
+            btn("Назад", "admin_menu", "⬅️")
+        ]
+    ])
+
+
+def turnover_text(period):
+    cnt, total = calc_turnover(period)
+
+    return (
+        f"📊 <b>Оборот {period_label(period)}</b>\n\n"
+
+        "<blockquote>"
+        f"🧾 Завершённых заказов: {cnt}\n"
+        f"💰 Сумма: {money(total)} ₽"
+        "</blockquote>\n\n"
+
+        "<i>Учитываются только заказы со статусом «Выполнен».</i>"
+    )
+
+
+def profit_text(period):
+    p = calc_profit(period)
+
+    return (
+        f"💰 <b>Выручка {period_label(period)}</b>\n\n"
+
+        "<blockquote>"
+        f"🧾 Заказов: {p['orders']}\n"
+        f"⭐ Звёзд продано: {p['stars']}\n"
+        f"💎 Premium продано: {p['premium']}\n\n"
+
+        f"💵 Продажи: {money(p['revenue'])} ₽\n"
+        f"📉 Себестоимость: {money(p['cost'])} ₽\n"
+        f"✅ <b>Чистая прибыль: {money(p['profit'])} ₽</b>"
+        "</blockquote>\n\n"
+
+        "<i>Звёзды: покупка 1,40 ₽ / продажа 1,50 ₽.<br/>"
+        "Premium: себестоимость 1 000 / 1 300 / 2 200 ₽.</i>"
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_panel(message: Message, state: FSMContext):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    await state.clear()
+
+    users = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
+
+    stats = db.execute(
+        """
+        SELECT
+            COUNT(*) AS total,
+            COUNT(CASE WHEN status='waiting'
+                THEN 1 END) AS waiting,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing,
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='rejected'
+                THEN 1 END) AS rejected
+        FROM orders
+        """
+    ).fetchone()
+
+    _, turn_total = calc_turnover("all")
+    p_all = calc_profit("all")
+
+    await send(
+        ADMIN_ID,
+
+        "👑 <b>Миллер Stars | Админ-панель</b>\n\n"
+
+        "<blockquote>"
+        f"👤 Пользователей: {users}\n"
+        f"📦 Всего заявок: {stats['total']}\n"
+        f"💳 Ожидают оплаты: {stats['waiting']}\n"
+        f"⏳ На проверке: {stats['processing']}\n"
+        f"✅ Завершено: {stats['done']}\n"
+        f"❌ Отклонено: {stats['rejected']}"
+        "</blockquote>\n\n"
+
+        "<blockquote>"
+        f"📊 Оборот (всё время): {money(turn_total)} ₽\n"
+        f"💰 Прибыль (всё время): {money(p_all['profit'])} ₽"
+        "</blockquote>\n\n"
+
+        f"🎨 Эмодзи: {len(EMOJIS)}/{len(EMOJI_NAMES)}\n"
+        f"💳 Оплата: Сбер {SBER_PHONE}",
+
+        admin_menu()
+    )
+
+
+@dp.callback_query(F.data == "admin_menu")
+async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    users = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
+
+    stats = db.execute(
+        """
+        SELECT
+            COUNT(*) AS total,
+            COUNT(CASE WHEN status='waiting'
+                THEN 1 END) AS waiting,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing,
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='rejected'
+                THEN 1 END) AS rejected
+        FROM orders
+        """
+    ).fetchone()
+
+    _, turn_total = calc_turnover("all")
+    p_all = calc_profit("all")
+
+    await edit(
+        call,
+
+        "👑 <b>Миллер Stars | Админ-панель</b>\n\n"
+
+        "<blockquote>"
+        f"👤 Пользователей: {users}\n"
+        f"📦 Всего заявок: {stats['total']}\n"
+        f"💳 Ожидают оплаты: {stats['waiting']}\n"
+        f"⏳ На проверке: {stats['processing']}\n"
+        f"✅ Завершено: {stats['done']}\n"
+        f"❌ Отклонено: {stats['rejected']}"
+        "</blockquote>\n\n"
+
+        "<blockquote>"
+        f"📊 Оборот (всё время): {money(turn_total)} ₽\n"
+        f"💰 Прибыль (всё время): {money(p_all['profit'])} ₽"
+        "</blockquote>\n\n"
+
+        f"🎨 Эмодзи: {len(EMOJIS)}/{len(EMOJI_NAMES)}\n"
+        f"💳 Оплата: Сбер {SBER_PHONE}",
+
+        admin_menu()
+    )
+
+
+@dp.callback_query(F.data == "admin_turnover")
+async def admin_turnover(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+
+        "📊 <b>Оборот</b>\n\n"
+
+        "Выберите период:",
+
+        admin_turnover_kb()
+    )
+
+
+@dp.callback_query(F.data.startswith("turnover:"))
+async def turnover_period(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    period = call.data.split(":")[1]
+
+    if period not in {"day", "month", "year", "all"}:
+        await call.answer("Ошибка")
+        return
+
+    await call.answer()
+
+    await edit(
+        call,
+        turnover_text(period),
+        admin_turnover_kb()
+    )
+
+
+@dp.callback_query(F.data == "admin_profit")
+async def admin_profit(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+
+        "💰 <b>Выручка</b>\n\n"
+
+        "Выберите период:",
+
+        admin_profit_kb()
+    )
+
+
+@dp.callback_query(F.data.startswith("profit:"))
+async def profit_period(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    period = call.data.split(":")[1]
+
+    if period not in {"day", "month", "year", "all"}:
+        await call.answer("Ошибка")
+        return
+
+    await call.answer()
+
+    await edit(
+        call,
+        profit_text(period),
+        admin_profit_kb()
+    )
+
+
+@dp.callback_query(F.data == "admin_orders")
+async def admin_orders(call: CallbackQuery):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+    await show_pending()
+
+
+@dp.callback_query(F.data == "admin_pending")
+async def admin_pending(call: CallbackQuery):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+    await show_pending()
+
+
+async def show_pending():
+
+    rows = db.execute(
+        """
+        SELECT * FROM orders
+        WHERE status='processing'
+        ORDER BY id ASC LIMIT 20
+        """
+    ).fetchall()
+
+    if not rows:
+
+        await send(
+            ADMIN_ID,
+            "✅ Все заказы обработаны!"
+        )
+        return
+
+    for order in rows:
+
+        await send(
+            ADMIN_ID,
+            admin_order_text(order),
+            admin_order_kb(order["code"])
+        )
+
+        await asyncio.sleep(0.2)
+
+
+@dp.message(Command("pending"))
+async def pending(message: Message):
+
+    if message.from_user.id == ADMIN_ID:
+        await show_pending()
+
+
+@dp.callback_query(F.data == "admin_users")
+async def admin_users(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    rows = db.execute(
+        """
+        SELECT
+            u.user_id,
+            u.username,
+            u.created_at,
+            COUNT(o.id) AS orders_count,
+            COALESCE(SUM(CASE WHEN o.status='done'
+                THEN o.amount END), 0) AS total_sum
+        FROM users u
+        LEFT JOIN orders o ON o.user_id = u.user_id
+        GROUP BY u.user_id
+        ORDER BY total_sum DESC
+        LIMIT 20
+        """
+    ).fetchall()
+
+    text = "👥 <b>Пользователи</b>\n\n"
+
+    if not rows:
+        text += "<blockquote>Пользователей пока нет.</blockquote>"
+    else:
+        for row in rows:
+            username = (
+                f"@{row['username']}"
+                if row["username"]
+                else "без username"
+            )
+
+            text += (
+                f"<b>{esc(username)}</b>\n"
+                "<blockquote>"
+                f"🆔 <code>{row['user_id']}</code>\n"
+                f"📦 Заказов: {row['orders_count']}\n"
+                f"💰 Сумма: {money(row['total_sum'])} ₽\n"
+                f"📅 Регистрация: {esc(row['created_at'][:10])}"
+                "</blockquote>\n\n"
+            )
+
+    await edit(
+        call,
+        text,
+        kb([
+            [btn("Назад", "admin_menu", "⬅️")]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "admin_find")
+async def admin_find(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+    await state.set_state(AdminStates.find_order)
+
+    await edit(
+        call,
+
+        "🔎 <b>Поиск заказа</b>\n\n"
+
+        "Введите номер заказа (например, <code>123456</code>)\n"
+        "или комментарий (4 цифры).",
+
+        kb([
+            [btn("Назад", "admin_menu", "⬅️")]
+        ])
+    )
+
+
+@dp.message(AdminStates.find_order)
+async def admin_find_input(
+    message: Message,
+    state: FSMContext
+):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    raw = (message.text or "").strip().lstrip("#")
+
+    order = db.execute(
+        """
+        SELECT * FROM orders
+        WHERE code=? OR comment=?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (raw, raw)
+    ).fetchone()
+
+    await state.clear()
+
+    if not order:
+        await send(
+            ADMIN_ID,
+            f"❌ Заказ <code>{esc(raw)}</code> не найден.",
+            kb([[btn("Назад", "admin_menu", "⬅️")]])
+        )
+        return
+
+    await send(
+        ADMIN_ID,
+
+        f"🔎 <b>Заказ #{order['code']}</b>\n\n"
+
+        "<blockquote>"
+        f"👤 {esc(order['username'])}\n"
+        f"🆔 <code>{order['user_id']}</code>\n\n"
+        f"📦 {esc(order['product'])}\n"
+        f"🎁 {esc(order['recipient'])}\n"
+        f"💰 {money(order['amount'])} ₽\n"
+        f"💬 Комментарий: <code>{order['comment']}</code>\n"
+        f"📅 {esc(order['created_at'])}\n"
+        f"📌 Статус: {esc(order['status'])}"
+        "</blockquote>",
+
+        kb([[btn("Назад", "admin_menu", "⬅️")]])
+    )
+
+
+@dp.callback_query(F.data == "admin_export")
+async def admin_export(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer("Готовим CSV...")
+
+    rows = db.execute(
+        """
+        SELECT code, user_id, username, product, recipient,
+               amount, comment, status, created_at
+        FROM orders
+        ORDER BY id DESC
+        """
+    ).fetchall()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    writer.writerow([
+        "code", "user_id", "username", "product", "recipient",
+        "amount_rub", "comment", "status", "created_at"
+    ])
+
+    for row in rows:
+        writer.writerow([
+            row["code"],
+            row["user_id"],
+            row["username"],
+            row["product"],
+            row["recipient"],
+            f"{row['amount'] / 100:.2f}",
+            row["comment"],
+            row["status"],
+            row["created_at"]
+        ])
+
+    data = output.getvalue().encode("utf-8-sig")
+
+    await bot.send_document(
+        ADMIN_ID,
+        BufferedInputFile(data, filename="orders.csv"),
+        caption=f"📋 Экспорт заказов ({len(rows)} шт.)"
+    )
+
+
+@dp.callback_query(F.data == "admin_broadcast")
+async def admin_broadcast(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+    await state.set_state(AdminStates.broadcast)
+
+    await edit(
+        call,
+
+        "📢 <b>Рассылка</b>\n\n"
+
+        "Отправьте текст сообщения, которое получат все пользователи.\n\n"
+
+        "⚠️ Поддерживается HTML-разметка.",
+
+        kb([
+            [btn("Отменить", "admin_menu", "❌")]
+        ])
+    )
+
+
+@dp.message(AdminStates.broadcast)
+async def admin_broadcast_send(
+    message: Message,
+    state: FSMContext
+):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    text = message.text or message.caption
+
+    if not text:
+        await send(
+            ADMIN_ID,
+            "❌ Отправьте текст.",
+            kb([[btn("Отменить", "admin_menu", "❌")]])
+        )
+        return
+
+    await state.clear()
+
+    users = db.execute(
+        "SELECT user_id FROM users"
+    ).fetchall()
+
+    sent = 0
+    failed = 0
+
+    status_msg = await send(
+        ADMIN_ID,
+        f"📢 Отправляем... 0/{len(users)}"
+    )
+
+    for i, row in enumerate(users, 1):
+        try:
+            await send(row["user_id"], text)
+            sent += 1
+        except TelegramAPIError:
+            failed += 1
+
+        if i % 20 == 0:
+            try:
+                await status_msg.edit_text(
+                    f"📢 Отправляем... {i}/{len(users)}"
+                )
+            except TelegramBadRequest:
+                pass
+
+        await asyncio.sleep(0.05)
+
+    await send(
+        ADMIN_ID,
+
+        "📢 <b>Рассылка завершена</b>\n\n"
+
+        "<blockquote>"
+        f"✅ Отправлено: {sent}\n"
+        f"❌ Ошибок: {failed}"
+        "</blockquote>",
+
+        kb([[btn("Назад", "admin_menu", "⬅️")]])
+    )
+
+
+@dp.callback_query(F.data == "admin_cleanup")
+async def admin_cleanup(call: CallbackQuery, state: FSMContext):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    count = db.execute(
+        "SELECT COUNT(*) FROM orders WHERE status='rejected'"
+    ).fetchone()[0]
+
+    if count == 0:
+        await edit(
+            call,
+            "🗑 <b>Очистка</b>\n\nОтклонённых заказов нет.",
+            kb([[btn("Назад", "admin_menu", "⬅️")]])
+        )
+        return
+
+    await edit(
+        call,
+
+        f"🗑 <b>Очистка</b>\n\n"
+
+        f"Найдено отклонённых заказов: <b>{count}</b>.\n\n"
+
+        "Удалить их из базы?",
+
+        kb([
+            [
+                btn("Да, удалить", "cleanup_yes", "✅"),
+                btn("Отмена", "admin_menu", "❌")
+            ]
+        ])
+    )
+
+
+@dp.callback_query(F.data == "cleanup_yes")
+async def cleanup_yes(call: CallbackQuery):
+
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+
+    result = db.execute(
+        "DELETE FROM orders WHERE status='rejected'"
+    )
+
+    db.commit()
+
+    await edit(
+        call,
+
+        f"🗑 <b>Очистка завершена</b>\n\n"
+
+        f"Удалено заказов: <b>{result.rowcount}</b>.",
+
+        kb([[btn("Назад", "admin_menu", "⬅️")]])
+    )
+
+
+# ============================================
+# НАСТРОЙКА PREMIUM ЭМОДЗИ
+# ============================================
+
+def emoji_keyboard():
+
+    rows = []
+
+    items = list(EMOJI_NAMES.items())
+
+    for i in range(0, len(items), 2):
+
+        row = []
+
+        for index in range(
+            i,
+            min(i + 2, len(items))
+        ):
+
+            emoji, name = items[index]
+
+            mark = " ✓" if emoji in EMOJIS else ""
+
+            row.append(
+                btn(
+                    name + mark,
+                    f"setemoji:{index}",
+                    emoji
+                )
+            )
+
+        rows.append(row)
+
+    rows.append([
+        btn(
+            "Предпросмотр",
+            "emoji_preview",
+            "💫"
+        )
+    ])
+
+    rows.append([
+        btn(
+            "Главное меню",
+            "home",
+            "🏠"
+        )
+    ])
+
+    return kb(rows)
+
+
+def emoji_panel_text():
+
+    return (
+        "🎨 <b>Premium-эмодзи</b>\n\n"
+
+        f"Установлено: "
+        f"<b>{len(EMOJIS)}/{len(EMOJI_NAMES)}</b>\n\n"
+
+        "<blockquote>"
+        "1. Выберите иконку.\n"
+        "2. Отправьте Premium-эмодзи.\n"
+        "3. Бот сохранит анимацию."
+        "</blockquote>\n\n"
+
+        "✓ — уже установлен."
+    )
+
+
+@dp.message(Command("emoji"))
+async def emoji_command(
+    message: Message,
+    state: FSMContext
+):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    await state.clear()
+
+    await send(
+        ADMIN_ID,
+        emoji_panel_text(),
+        emoji_keyboard()
+    )
+
+
+@dp.callback_query(F.data == "admin_emoji")
+async def emoji_panel(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    if call.from_user.id != ADMIN_ID:
+
+        await call.answer("Нет доступа")
+        return
+
+    await state.clear()
+    await call.answer()
+
+    await edit(
+        call,
+        emoji_panel_text(),
+        emoji_keyboard()
+    )
+
+
+@dp.callback_query(F.data.startswith("setemoji:"))
+async def choose_emoji(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
+    if call.from_user.id != ADMIN_ID:
+
+        await call.answer("Нет доступа")
+        return
+
+    raw = call.data.split(":")[1]
+
+    if not raw.isdigit():
+
+        await call.answer("Ошибка")
+        return
+
+    index = int(raw)
+
+    items = list(EMOJI_NAMES.items())
+
+    if index >= len(items):
+
+        await call.answer("Ошибка")
+        return
+
+    emoji, name = items[index]
+
+    await state.clear()
+    await call.answer()
+
+    await state.set_state(EmojiSetup.waiting)
+
+    await state.update_data(
+        target=emoji
+    )
+
+    await edit(
+        call,
+
+        "🎨 <b>Установка Premium-эмодзи</b>\n\n"
+
+        f"Раздел: <b>{name}</b>\n"
+        f"Стандартная иконка: {emoji}\n\n"
+
+        "Отправьте понравившийся "
+        "анимированный Premium-эмодзи "
+        "одним сообщением.",
+
+        kb([
+            [
+                btn(
+                    "Отменить",
+                    "admin_emoji",
+                    "❌"
+                )
+            ]
+        ])
+    )
+
+
+@dp.message(Command("resetemoji"))
+async def reset_emoji(
+    message: Message,
+    state: FSMContext
+):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    await state.clear()
+
+    EMOJIS.clear()
+    save_emojis()
+
+    await message.answer(
+        "Настройки Premium-эмодзи сброшены."
+    )
+
+
+def preview_text():
+
+    return (
+        "💫 <b>Миллер Stars</b>\n\n"
+
+        "👋 Добро пожаловать!\n\n"
+
+        "<blockquote>"
+        "⭐ Telegram Stars\n"
+        "💎 Telegram Premium\n"
+        "🔥 Выгодные предложения\n"
+        "💰 Стоимость заказа\n"
+        "🎁 Подарки друзьям"
+        "</blockquote>\n\n"
+
+        "👤 Личный кабинет\n"
+        "📦 Мои заказы\n"
+        "💬 Поддержка\n"
+        "👑 Админ-панель\n\n"
+
+        "💳 Оплата заказа\n"
+        "⏳ Обрабатывается\n"
+        "✅ Выполнен\n"
+        "❌ Отклонён\n\n"
+
+        "💙 Спасибо, что выбираете нас!"
+    )
+
+
+@dp.message(Command("testemoji"))
+async def test_emoji(message: Message):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    await send(
+        ADMIN_ID,
+        preview_text(),
+        main_kb()
+    )
+
+
+@dp.callback_query(F.data == "emoji_preview")
+async def emoji_preview(call: CallbackQuery):
+
+    if call.from_user.id != ADMIN_ID:
+
+        await call.answer("Нет доступа")
+        return
+
+    await call.answer()
+
+    await edit(
+        call,
+
+        preview_text(),
+
+        kb([
+            [
+                btn(
+                    "Настроить эмодзи",
+                    "admin_emoji",
+                    "🎨"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
+        ])
+    )
+
+
+@dp.message(EmojiSetup.waiting)
+async def receive_emoji(
+    message: Message,
+    state: FSMContext
+):
+
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    data = await state.get_data()
+
+    target = data.get("target")
+
+    if target not in EMOJI_NAMES:
+
+        await state.clear()
+        return
+
+    entities = (
+        message.entities
+        or message.caption_entities
+        or []
+    )
+
+    emoji_id = next(
+        (
+            entity.custom_emoji_id
+            for entity in entities
+            if entity.type == "custom_emoji"
+        ),
+        None
+    )
+
+    if (
+        not emoji_id
+        and message.sticker
+        and message.sticker.custom_emoji_id
+    ):
+        emoji_id = message.sticker.custom_emoji_id
+
+    if not emoji_id:
+
+        await message.answer(
+            "❌ Premium-эмодзи не обнаружен.\n\n"
+            "Отправьте кастомный эмодзи "
+            "из панели Telegram.",
+
+            reply_markup=kb([
+                [
+                    btn(
+                        "Отменить",
+                        "admin_emoji"
+                    )
+                ]
+            ])
+        )
+        return
+
+    EMOJIS[target] = str(emoji_id)
+
+    save_emojis()
+
+    await state.clear()
+
+    await send(
+        ADMIN_ID,
+
+        "✅ <b>Premium-эмодзи сохранён!</b>\n\n"
+
+        f"Название: {EMOJI_NAMES[target]}\n"
+        f"Предпросмотр: {target}\n\n"
+
+        f"ID: <code>{emoji_id}</code>\n\n"
+
+        "Настройки сохранены.",
+
+        kb([
+            [
+                btn(
+                    "Установить следующий",
+                    "admin_emoji",
+                    "🎨"
+                )
+            ],
+            [
+                btn(
+                    "Предпросмотр",
+                    "emoji_preview",
+                    "💫"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
+        ])
+    )
+
+
+# ============================================
+# ОБРАБОТКА КОЛИЧЕСТВА
+# ============================================
+
+@dp.message(Order.amount)
+async def input_amount(
+    message: Message,
+    state: FSMContext
+):
+
+    raw = (message.text or "").strip()
+
+    if not re.fullmatch(r"[0-9]{1,6}", raw):
+
+        await send(
+            message.chat.id,
+            "❌ Введите целое число.",
+            back_kb()
+        )
+        return
+
+    count = int(raw)
+
+    if not MIN_STARS <= count <= MAX_STARS:
+
+        await send(
+            message.chat.id,
+            "❌ Введите от 50 до 100 000 звёзд.",
+            back_kb()
+        )
+        return
+
+    await state.update_data(
+        product=f"{count} Telegram Stars ⭐",
+        amount=count * STAR_PRICE
+    )
+
+    await ask_recipient(
+        message.chat.id,
+        state
+    )
+
+
+# ============================================
+# ОБРАБОТКА ПОЛУЧАТЕЛЯ
+# ============================================
+
+@dp.message(Order.recipient)
+async def input_recipient(
+    message: Message,
+    state: FSMContext
+):
+
+    username = (message.text or "").strip()
+
+    username = username.removeprefix("@")
+
+    if not re.fullmatch(
+        r"[A-Za-z0-9_]{4,32}",
+        username
+    ):
+
+        await send(
+            message.chat.id,
+
+            "❌ <b>Неверный формат</b>\n\n"
+
+            "Введите Telegram-юзернейм.\n\n"
+
+            "Пример: <code>@username</code>",
+
+            back_kb()
+        )
+        return
+
+    await state.update_data(
+        recipient=f"@{username}"
+    )
+
+    await show_confirm(
+        message.chat.id,
+        state
+    )
+
+
+# ============================================
+# НЕИЗВЕСТНЫЕ СООБЩЕНИЯ
+# ============================================
+
+@dp.message()
+async def unknown(message: Message):
+
+    await send(
+        message.chat.id,
+
+        "💫 <b>Миллер Stars</b>\n\n"
+
+        "Выберите интересующий вас раздел.",
+
+        main_kb()
+    )
+
+
+@dp.callback_query()
+async def expired(call: CallbackQuery):
+
+    await call.answer(
+        "Кнопка устарела. Отправьте /start.",
+        show_alert=True
+    )
+
+
+# ============================================
+# ЗАПУСК
+# ============================================
+
+async def main():
+
+    logging.basicConfig(
+        level=logging.INFO
+    )
+
+    try:
+
+        me = await bot.get_me()
+
+        await bot.set_my_commands([
+            BotCommand(
+                command="start",
+                description="Главное меню"
+            )
+        ])
+
+        print()
+        print("====================================")
+        print("           MILLER STARS")
+        print("====================================")
+        print(f" Бот: @{me.username}")
+        print(f" Администратор: {ADMIN_ID}")
+        print(f" Premium эмодзи: {len(EMOJIS)}")
+        print(" База данных: подключена")
+        print(" Оплата: перевод на Сбер")
+        print(f" Реквизиты: {SBER_PHONE}")
+        print(f" Звёзды: покупка {money(STAR_COST)} / продажа {money(STAR_PRICE)}")
+        print(" Бот запущен!")
+        print("====================================")
+        print()
+
+        await dp.start_polling(bot)
+
+    finally:
+
+        db.close()
+
+        await bot.session.close()
+
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
