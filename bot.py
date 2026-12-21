@@ -9,7 +9,7 @@ import re
 import secrets
 import sqlite3
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -46,16 +46,21 @@ TOKEN = os.getenv("BOT_TOKEN")
 
 ADMIN_ID = 7987319415
 
+SUPPORT = os.getenv(
+    "SUPPORT_USERNAME", ""
+).lstrip("@")
+
 # Реквизиты для оплаты
 SBER_PHONE = "+7 909 338 45 56"
 SBER_PHONE_RAW = "79093384556"
 
 # Цены (в копейках)
-STAR_PRICE = 150
-STAR_COST = 140
+STAR_PRICE = 150          # продажа: 1,50 ₽ за 1 звезду
+STAR_COST = 140           # себестоимость: 1,40 ₽ за 1 звезду (маржа 10 коп)
 MIN_STARS = 50
 MAX_STARS = 100000
 
+# Premium: цена продажи и себестоимость (копейки)
 PREMIUM = {
     3: 115000,
     6: 150000,
@@ -63,13 +68,20 @@ PREMIUM = {
 }
 
 PREMIUM_COST = {
-    3: 100000,
-    6: 130000,
-    12: 220000
+    3: 100000,   # себестоимость 3 мес — 1 000 ₽
+    6: 130000,   # 1 300 ₽
+    12: 220000   # 2 200 ₽
 }
 
+# Конкурс завершается 5 января 2027 года в 18:00 по Москве.
+MOSCOW_TZ = timezone(timedelta(hours=3))
+CONTEST_END = datetime(2027, 1, 5, 18, 0, tzinfo=MOSCOW_TZ)
+CONTEST_END_TEXT = "5 января 2027 года, 18:00 МСК"
+
 if not TOKEN:
-    raise ValueError("Не указан BOT_TOKEN в файле .env")
+    raise ValueError(
+        "Не указан BOT_TOKEN в файле .env"
+    )
 
 bot = Bot(
     token=TOKEN,
@@ -80,15 +92,24 @@ bot = Bot(
 
 dp = Dispatcher()
 
-dp.message.filter(F.chat.type == "private")
-dp.callback_query.filter(F.message.chat.type == "private")
+dp.message.filter(
+    F.chat.type == "private"
+)
+
+dp.callback_query.filter(
+    F.message.chat.type == "private"
+)
 
 # ============================================
 # БАЗА ДАННЫХ
 # ============================================
 
-db = sqlite3.connect(BASE_DIR / "miller_stars.db")
+db = sqlite3.connect(
+    BASE_DIR / "miller_stars.db"
+)
+
 db.row_factory = sqlite3.Row
+
 db.execute("PRAGMA journal_mode=WAL")
 
 db.execute("""
@@ -116,15 +137,21 @@ CREATE TABLE IF NOT EXISTS orders (
 )
 """)
 
+# Один билет на один успешно завершённый заказ. order_code защищён от дублей.
 db.execute("""
-CREATE TABLE IF NOT EXISTS support_tickets (
+CREATE TABLE IF NOT EXISTS contest_tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
-    username TEXT,
-    message_text TEXT,
-    admin_msg_id INTEGER,
-    status TEXT NOT NULL DEFAULT 'open',
+    order_code TEXT NOT NULL UNIQUE,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
+)
+""")
+
+# Здесь хранятся фото и подпись конкурсного поста.
+db.execute("""
+CREATE TABLE IF NOT EXISTS contest_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL
 )
 """)
 
@@ -138,7 +165,9 @@ db.commit()
 def migrate_orders_table():
     existing = {
         row["name"]
-        for row in db.execute("PRAGMA table_info(orders)").fetchall()
+        for row in db.execute(
+            "PRAGMA table_info(orders)"
+        ).fetchall()
     }
 
     needed = {
@@ -152,7 +181,8 @@ def migrate_orders_table():
         if column not in existing:
             try:
                 db.execute(
-                    f"ALTER TABLE orders ADD COLUMN {column} {definition}"
+                    f"ALTER TABLE orders "
+                    f"ADD COLUMN {column} {definition}"
                 )
             except sqlite3.OperationalError:
                 pass
@@ -163,13 +193,17 @@ def migrate_orders_table():
 def rebuild_orders_table():
     columns = {
         row["name"]
-        for row in db.execute("PRAGMA table_info(orders)").fetchall()
+        for row in db.execute(
+            "PRAGMA table_info(orders)"
+        ).fetchall()
     }
 
     if "request_id" not in columns:
         return
 
-    logging.info("Пересоздаём таблицу orders (убираем request_id)")
+    logging.info(
+        "Пересоздаём таблицу orders (убираем request_id)"
+    )
 
     db.execute("ALTER TABLE orders RENAME TO orders_old")
 
@@ -192,7 +226,9 @@ def rebuild_orders_table():
 
     old_cols = {
         row["name"]
-        for row in db.execute("PRAGMA table_info(orders_old)").fetchall()
+        for row in db.execute(
+            "PRAGMA table_info(orders_old)"
+        ).fetchall()
     }
 
     comment_expr = "comment" if "comment" in old_cols else "NULL"
@@ -266,15 +302,23 @@ EMOJI_NAMES = {
 
 def load_emojis():
     try:
-        data = json.loads(EMOJI_FILE.read_text(encoding="utf-8"))
+        data = json.loads(
+            EMOJI_FILE.read_text(
+                encoding="utf-8"
+            )
+        )
+
         if isinstance(data, dict):
             return {
                 key: str(value)
                 for key, value in data.items()
-                if key in EMOJI_NAMES and str(value).isdigit()
+                if key in EMOJI_NAMES
+                and str(value).isdigit()
             }
+
     except (OSError, json.JSONDecodeError):
         pass
+
     return {}
 
 
@@ -283,15 +327,25 @@ EMOJIS = load_emojis()
 
 def save_emojis():
     EMOJI_FILE.write_text(
-        json.dumps(EMOJIS, ensure_ascii=False, indent=4),
+        json.dumps(
+            EMOJIS,
+            ensure_ascii=False,
+            indent=4
+        ),
         encoding="utf-8"
     )
 
 
 def design(text):
     for emoji, emoji_id in EMOJIS.items():
-        custom = f'<tg-emoji emoji-id="{emoji_id}">{emoji}</tg-emoji>'
+
+        custom = (
+            f'<tg-emoji emoji-id="{emoji_id}">'
+            f'{emoji}</tg-emoji>'
+        )
+
         text = text.replace(emoji, custom)
+
     return text
 
 
@@ -300,41 +354,69 @@ def plain_keyboard(markup):
         return None
 
     rows = []
+
     for row in markup.inline_keyboard:
         new_row = []
+
         for button in row:
-            data = button.model_dump(exclude_none=True)
+            data = button.model_dump(
+                exclude_none=True
+            )
+
             data.pop("icon_custom_emoji_id", None)
             data.pop("style", None)
-            new_row.append(InlineKeyboardButton(**data))
+
+            new_row.append(
+                InlineKeyboardButton(**data)
+            )
+
         rows.append(new_row)
 
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=rows
+    )
 
 
 async def send(chat_id, text, markup=None):
     try:
         return await bot.send_message(
-            chat_id, design(text), reply_markup=markup
+            chat_id,
+            design(text),
+            reply_markup=markup
         )
+
     except TelegramBadRequest:
         return await bot.send_message(
-            chat_id, text, reply_markup=plain_keyboard(markup)
+            chat_id,
+            text,
+            reply_markup=plain_keyboard(markup)
         )
 
 
 async def edit(call, text, markup=None):
     try:
-        await call.message.edit_text(design(text), reply_markup=markup)
+        await call.message.edit_text(
+            design(text),
+            reply_markup=markup
+        )
+
     except TelegramBadRequest as error:
+
         if "message is not modified" in str(error):
             return
+
         try:
             await call.message.edit_text(
-                text, reply_markup=plain_keyboard(markup)
+                text,
+                reply_markup=plain_keyboard(markup)
             )
+
         except TelegramBadRequest:
-            await send(call.from_user.id, text, markup)
+            await send(
+                call.from_user.id,
+                text,
+                markup
+            )
 
 
 # ============================================
@@ -351,10 +433,6 @@ class Payment(StatesGroup):
     screenshot = State()
 
 
-class Support(StatesGroup):
-    waiting = State()
-
-
 class EmojiSetup(StatesGroup):
     waiting = State()
 
@@ -362,7 +440,7 @@ class EmojiSetup(StatesGroup):
 class AdminStates(StatesGroup):
     broadcast = State()
     find_order = State()
-    reply_support = State()
+    contest_post = State()
 
 
 # ============================================
@@ -375,50 +453,127 @@ def esc(value):
 
 def money(value):
     rubles, remainder = divmod(value, 100)
+
     result = f"{rubles:,}".replace(",", " ")
+
     if remainder:
         result += f",{remainder:02d}"
+
     return result
+
+
+def contest_is_active():
+    """Проверяет, не завершился ли конкурс по московскому времени."""
+    return datetime.now(MOSCOW_TZ) <= CONTEST_END
+
+
+def contest_ticket_count(user_id):
+    return db.execute(
+        "SELECT COUNT(*) FROM contest_tickets WHERE user_id=?",
+        (user_id,)
+    ).fetchone()[0]
+
+
+def get_contest_post():
+    rows = db.execute(
+        "SELECT setting_key, setting_value FROM contest_settings"
+    ).fetchall()
+    settings = {row["setting_key"]: row["setting_value"] for row in rows}
+    photo_id = settings.get("photo_file_id")
+    caption = settings.get("caption")
+    if not photo_id or not caption:
+        return None
+    return photo_id, caption
+
+
+def save_contest_post(photo_id, caption):
+    db.execute(
+        """
+        INSERT INTO contest_settings(setting_key, setting_value)
+        VALUES ('photo_file_id', ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value
+        """,
+        (photo_id,)
+    )
+    db.execute(
+        """
+        INSERT INTO contest_settings(setting_key, setting_value)
+        VALUES ('caption', ?)
+        ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value
+        """,
+        (caption,)
+    )
+    db.commit()
 
 
 def generate_code():
     for _ in range(100):
-        code = str(secrets.randbelow(900000) + 100000)
+
+        code = str(
+            secrets.randbelow(900000) + 100000
+        )
+
         exists = db.execute(
-            "SELECT 1 FROM orders WHERE code=?", (code,)
+            "SELECT 1 FROM orders WHERE code=?",
+            (code,)
         ).fetchone()
+
         if not exists:
             return code
-    raise RuntimeError("Не удалось создать номер заказа")
+
+    raise RuntimeError(
+        "Не удалось создать номер заказа"
+    )
 
 
 def generate_comment():
     for _ in range(100):
-        comment = str(secrets.randbelow(9000) + 1000)
+
+        comment = str(
+            secrets.randbelow(9000) + 1000
+        )
+
         exists = db.execute(
-            "SELECT 1 FROM orders WHERE comment=?", (comment,)
+            "SELECT 1 FROM orders WHERE comment=?",
+            (comment,)
         ).fetchone()
+
         if not exists:
             return comment
-    raise RuntimeError("Не удалось создать комментарий")
+
+    raise RuntimeError(
+        "Не удалось создать комментарий"
+    )
 
 
 def btn(text, data, emoji=None):
-    options = {"text": text, "callback_data": data}
+
+    options = {
+        "text": text,
+        "callback_data": data
+    }
+
     if emoji:
+
         emoji_id = EMOJIS.get(emoji)
+
         if (
             emoji_id
-            and "icon_custom_emoji_id" in InlineKeyboardButton.model_fields
+            and "icon_custom_emoji_id"
+            in InlineKeyboardButton.model_fields
         ):
             options["icon_custom_emoji_id"] = emoji_id
+
         else:
             options["text"] = f"{emoji} {text}"
+
     return InlineKeyboardButton(**options)
 
 
 def kb(rows):
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(
+        inline_keyboard=rows
+    )
 
 
 def main_kb():
@@ -432,6 +587,9 @@ def main_kb():
             btn("Мои заказы", "orders", "📦")
         ],
         [
+            btn("Мои билеты", "my_tickets", "🎟")
+        ],
+        [
             btn("Поддержка", "support", "💬"),
             btn("О сервисе", "info", "📖")
         ]
@@ -439,29 +597,63 @@ def main_kb():
 
 
 def back_kb():
-    return kb([[btn("Главное меню", "home", "🏠")]])
+    return kb([
+        [
+            btn("Главное меню", "home", "🏠")
+        ]
+    ])
 
 
 def admin_order_kb(code):
     return kb([
-        [btn("Завершить заказ", f"done:{code}", "✅")],
-        [btn("Отклонить", f"reject:{code}", "❌")]
+        [
+            btn(
+                "Завершить заказ",
+                f"done:{code}",
+                "✅"
+            )
+        ],
+        [
+            btn(
+                "Отклонить",
+                f"reject:{code}",
+                "❌"
+            )
+        ]
     ])
 
 
 def welcome(name):
+    if contest_is_active():
+        contest_notice = (
+            f"🎁 <b>Розыгрыш до {CONTEST_END_TEXT}!</b>\n"
+            "За каждый успешно завершённый заказ начисляется 1 билет."
+        )
+    else:
+        contest_notice = "🎁 Розыгрыш завершён. Спасибо за участие!"
+
     return (
         "💫 <b>Миллер Stars</b>\n\n"
+
         f"👋 Привет, <b>{esc(name)}</b>!\n\n"
-        "Добро пожаловать в магазин Telegram Stars и Premium.\n\n"
+
+        "Добро пожаловать в магазин "
+        "Telegram Stars и Premium.\n\n"
+
+        f"{contest_notice}\n\n"
+
         "<blockquote>"
         "⭐ <b>Telegram Stars</b>\n"
         "От 75 ₽ за 50 звёзд\n\n"
+
         "💎 <b>Telegram Premium</b>\n"
         "От 1 150 ₽ за подписку"
         "</blockquote>\n\n"
+
         "🎁 Для себя и в подарок друзьям.\n\n"
+
         "💳 Оплата переводом на Сбер.\n\n"
+
         "<b>Выберите интересующий раздел ↓</b>"
     )
 
@@ -472,6 +664,7 @@ def welcome(name):
 
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
+
     await state.clear()
 
     db.execute(
@@ -481,8 +674,12 @@ async def start(message: Message, state: FSMContext):
         ON CONFLICT(user_id)
         DO UPDATE SET username=excluded.username
         """,
-        (message.from_user.id, message.from_user.username)
+        (
+            message.from_user.id,
+            message.from_user.username
+        )
     )
+
     db.commit()
 
     await send(
@@ -494,9 +691,40 @@ async def start(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "home")
 async def home(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
-    await edit(call, welcome(call.from_user.first_name), main_kb())
+
+    await edit(
+        call,
+        welcome(call.from_user.first_name),
+        main_kb()
+    )
+
+
+@dp.callback_query(F.data == "my_tickets")
+async def my_tickets(call: CallbackQuery, state: FSMContext):
+
+    await state.clear()
+    await call.answer()
+
+    count = contest_ticket_count(call.from_user.id)
+
+    if contest_is_active():
+        contest_status = (
+            f"🎁 Конкурс идёт до <b>{CONTEST_END_TEXT}</b>.\n"
+            "За каждый успешно завершённый заказ начисляется 1 билет."
+        )
+    else:
+        contest_status = "⏰ Приём билетов завершён. Ожидайте итоги розыгрыша."
+
+    await edit(
+        call,
+        "🎟 <b>Мои билеты</b>\n\n"
+        f"У вас билетов: <b>{count}</b>\n\n"
+        f"{contest_status}",
+        back_kb()
+    )
 
 
 # ============================================
@@ -505,39 +733,70 @@ async def home(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "stars")
 async def stars(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
 
-    amounts = [50, 100, 150, 200, 250, 500, 1000, 2500, 5000, 10000]
+    amounts = [
+        50, 100,
+        150, 200,
+        250, 500,
+        1000, 2500,
+        5000, 10000
+    ]
+
     rows = []
 
     for i in range(0, len(amounts), 2):
         rows.append([
-            btn(f"{n} · {money(n * STAR_PRICE)} ₽", f"star:{n}", "⭐")
+            btn(
+                f"{n} · {money(n * STAR_PRICE)} ₽",
+                f"star:{n}",
+                "⭐"
+            )
             for n in amounts[i:i + 2]
         ])
 
-    rows.append([btn("Своё количество", "custom", "✏️")])
-    rows.append([btn("Главное меню", "home", "🏠")])
+    rows.append([
+        btn(
+            "Своё количество",
+            "custom",
+            "✏️"
+        )
+    ])
+
+    rows.append([
+        btn("Главное меню", "home", "🏠")
+    ])
 
     await edit(
         call,
+
         "⭐ <b>Telegram Stars</b>\n\n"
+
         "Откройте новые возможности Telegram.\n\n"
+
         "<blockquote>"
         "🎁 Подарки друзьям\n"
         "💙 Поддержка авторов\n"
         "🚀 Цифровые товары"
         "</blockquote>\n\n"
+
         "💰 Курс: <b>1 ⭐ = 1,50 ₽</b>\n"
         "📦 Минимум: <b>50 звёзд</b>\n\n"
+
         "<i>Выберите количество звёзд ↓</i>",
+
         kb(rows)
     )
 
 
 @dp.callback_query(F.data.startswith("star:"))
-async def select_star(call: CallbackQuery, state: FSMContext):
+async def select_star(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     raw = call.data.split(":")[1]
 
     if not raw.isdigit():
@@ -558,25 +817,33 @@ async def select_star(call: CallbackQuery, state: FSMContext):
         amount=count * STAR_PRICE
     )
 
-    await ask_recipient(call.from_user.id, state)
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
 
 
 @dp.callback_query(F.data == "custom")
 async def custom(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
     await state.set_state(Order.amount)
 
     await edit(
         call,
+
         "✏️ <b>Своё количество</b>\n\n"
+
         "<blockquote>"
         "⭐ Минимум: 50\n"
         "⭐ Максимум: 100 000\n"
         "💰 Курс: 1,50 ₽"
         "</blockquote>\n\n"
+
         "Введите количество звёзд.\n\n"
         "Например: <code>350</code>",
+
         back_kb()
     )
 
@@ -587,13 +854,17 @@ async def custom(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "premium")
 async def premium(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
 
     await edit(
         call,
+
         "💎 <b>Telegram Premium</b>\n\n"
+
         "Откройте больше возможностей Telegram.\n\n"
+
         "<blockquote>"
         "⚡ Ускоренная загрузка файлов\n"
         "🚀 Увеличенные лимиты\n"
@@ -601,20 +872,51 @@ async def premium(call: CallbackQuery, state: FSMContext):
         "💎 Значок Premium\n"
         "🎁 Дополнительные возможности"
         "</blockquote>\n\n"
+
         "🔥 <b>Выгодное предложение</b>\n"
         "12 месяцев — 212,50 ₽ в месяц.\n\n"
+
         "<i>Выберите срок подписки ↓</i>",
+
         kb([
-            [btn("3 месяца · 1 150 ₽", "prem:3", "💎")],
-            [btn("6 месяцев · 1 500 ₽", "prem:6", "💎")],
-            [btn("12 месяцев · 2 550 ₽", "prem:12", "🔥")],
-            [btn("Главное меню", "home", "🏠")]
+            [
+                btn(
+                    "3 месяца · 1 150 ₽",
+                    "prem:3",
+                    "💎"
+                )
+            ],
+            [
+                btn(
+                    "6 месяцев · 1 500 ₽",
+                    "prem:6",
+                    "💎"
+                )
+            ],
+            [
+                btn(
+                    "12 месяцев · 2 550 ₽",
+                    "prem:12",
+                    "🔥"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
         ])
     )
 
 
 @dp.callback_query(F.data.startswith("prem:"))
-async def select_premium(call: CallbackQuery, state: FSMContext):
+async def select_premium(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     raw = call.data.split(":")[1]
 
     if raw not in {"3", "6", "12"}:
@@ -631,7 +933,10 @@ async def select_premium(call: CallbackQuery, state: FSMContext):
         amount=PREMIUM[months]
     )
 
-    await ask_recipient(call.from_user.id, state)
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
 
 
 # ============================================
@@ -639,37 +944,65 @@ async def select_premium(call: CallbackQuery, state: FSMContext):
 # ============================================
 
 async def ask_recipient(chat_id, state):
+
     await state.set_state(Order.recipient)
+
     data = await state.get_data()
 
     await send(
         chat_id,
+
         "🎁 <b>Получатель заказа</b>\n\n"
+
         "<blockquote>"
         f"📦 {esc(data['product'])}\n"
         f"💰 {money(data['amount'])} ₽"
         "</blockquote>\n\n"
+
         "Кому отправить покупку?\n\n"
-        "Введите <b>@username</b> получателя или нажмите кнопку ниже.\n\n"
+
+        "Введите <b>@username</b> получателя "
+        "или нажмите кнопку ниже.\n\n"
+
         "<i>Пример: @username</i>",
+
         kb([
-            [btn("Купить себе", "myself", "👤")],
-            [btn("Отменить", "home", "❌")]
+            [
+                btn("Купить себе", "myself", "👤")
+            ],
+            [
+                btn("Отменить", "home", "❌")
+            ]
         ])
     )
 
 
-@dp.callback_query(Order.recipient, F.data == "myself")
+@dp.callback_query(
+    Order.recipient,
+    F.data == "myself"
+)
 async def myself(call: CallbackQuery, state: FSMContext):
+
     username = call.from_user.username
 
     if not username:
-        await call.answer("Установите username в Telegram.", show_alert=True)
+
+        await call.answer(
+            "Установите username в Telegram.",
+            show_alert=True
+        )
         return
 
     await call.answer()
-    await state.update_data(recipient=f"@{username}")
-    await show_confirm(call.from_user.id, state)
+
+    await state.update_data(
+        recipient=f"@{username}"
+    )
+
+    await show_confirm(
+        call.from_user.id,
+        state
+    )
 
 
 # ============================================
@@ -677,36 +1010,73 @@ async def myself(call: CallbackQuery, state: FSMContext):
 # ============================================
 
 async def show_confirm(chat_id, state):
+
     await state.set_state(Order.confirm)
+
     data = await state.get_data()
 
     await send(
         chat_id,
+
         "🧾 <b>Оформление заказа</b>\n\n"
+
         "Проверьте данные перед оплатой.\n\n"
+
         "<blockquote>"
         "📦 <b>Товар</b>\n"
         f"{esc(data['product'])}\n\n"
+
         "👤 <b>Получатель</b>\n"
         f"{esc(data['recipient'])}\n\n"
+
         "💰 <b>Стоимость</b>\n"
         f"{money(data['amount'])} ₽"
         "</blockquote>\n\n"
+
         "💳 <b>Способ оплаты</b>\n"
         "Перевод на карту Сбербанка.\n\n"
-        "После нажатия кнопки бот выдаст реквизиты и уникальный комментарий к переводу.",
+
+        "После нажатия кнопки бот выдаст "
+        "реквизиты и уникальный комментарий "
+        "к переводу.",
+
         kb([
-            [btn("Перейти к оплате", "pay_sber", "💳")],
-            [btn("Изменить получателя", "change_user", "✏️")],
-            [btn("Отменить", "home", "❌")]
+            [
+                btn(
+                    "Перейти к оплате",
+                    "pay_sber",
+                    "💳"
+                )
+            ],
+            [
+                btn(
+                    "Изменить получателя",
+                    "change_user",
+                    "✏️"
+                )
+            ],
+            [
+                btn("Отменить", "home", "❌")
+            ]
         ])
     )
 
 
-@dp.callback_query(Order.confirm, F.data == "change_user")
-async def change_user(call: CallbackQuery, state: FSMContext):
+@dp.callback_query(
+    Order.confirm,
+    F.data == "change_user"
+)
+async def change_user(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     await call.answer()
-    await ask_recipient(call.from_user.id, state)
+
+    await ask_recipient(
+        call.from_user.id,
+        state
+    )
 
 
 # ============================================
@@ -714,36 +1084,65 @@ async def change_user(call: CallbackQuery, state: FSMContext):
 # ============================================
 
 def payment_text(order):
+
     return (
         "💳 <b>Оплата переводом на Сбер</b>\n\n"
+
         f"🧾 Номер заказа: <code>#{order['code']}</code>\n\n"
+
         "<blockquote>"
         f"📦 {esc(order['product'])}\n"
         f"👤 {esc(order['recipient'])}\n"
         f"💰 Сумма: {money(order['amount'])} ₽"
         "</blockquote>\n\n"
+
         "📱 <b>Номер получателя</b>\n"
         f"<code>{SBER_PHONE}</code>\n\n"
+
         "💬 <b>Комментарий к переводу</b>\n"
         f"<code>{order['comment']}</code>\n\n"
-        "⚠️ <b>Важно:</b> обязательно укажите комментарий <b>ровно этими цифрами</b> — по нему администратор найдёт ваш платёж.\n\n"
-        "После перевода отправьте <b>скриншот</b> чека в этот чат."
+
+        "⚠️ <b>Важно:</b> обязательно укажите "
+        "комментарий <b>ровно этими цифрами</b> — "
+        "по нему администратор найдёт ваш платёж.\n\n"
+
+        "После перевода отправьте <b>скриншот</b> "
+        "чека в этот чат."
     )
 
 
 def payment_kb():
     return kb([
-        [btn("Отправить скриншот", "send_screenshot", "📤")],
-        [btn("Главное меню", "home", "🏠")]
+        [
+            btn(
+                "Отправить скриншот",
+                "send_screenshot",
+                "📤"
+            )
+        ],
+        [
+            btn(
+                "Главное меню",
+                "home",
+                "🏠"
+            )
+        ]
     ])
 
 
 @dp.callback_query(F.data == "pay_sber")
-async def pay_sber(call: CallbackQuery, state: FSMContext):
+async def pay_sber(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     data = await state.get_data()
 
     if not data.get("product") or not data.get("amount"):
-        await call.answer("Заявка устарела. Начните заново.", show_alert=True)
+        await call.answer(
+            "Заявка устарела. Начните заново.",
+            show_alert=True
+        )
         return
 
     user_id = call.from_user.id
@@ -751,13 +1150,17 @@ async def pay_sber(call: CallbackQuery, state: FSMContext):
     active = db.execute(
         """
         SELECT COUNT(*) FROM orders
-        WHERE user_id=? AND status IN ('waiting', 'processing')
+        WHERE user_id=?
+        AND status IN ('waiting', 'processing')
         """,
         (user_id,)
     ).fetchone()[0]
 
     if active >= 3:
-        await call.answer("У вас уже есть 3 активных заказа.", show_alert=True)
+        await call.answer(
+            "У вас уже есть 3 активных заказа.",
+            show_alert=True
+        )
         return
 
     code = generate_code()
@@ -772,25 +1175,43 @@ async def pay_sber(call: CallbackQuery, state: FSMContext):
     db.execute(
         """
         INSERT INTO orders (
-            code, user_id, username, product,
-            recipient, amount, comment, status
+            code,
+            user_id,
+            username,
+            product,
+            recipient,
+            amount,
+            comment,
+            status
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, 'waiting')
         """,
         (
-            code, user_id, username, data["product"],
-            data["recipient"], data["amount"], comment
+            code,
+            user_id,
+            username,
+            data["product"],
+            data["recipient"],
+            data["amount"],
+            comment
         )
     )
+
     db.commit()
 
     order = db.execute(
-        "SELECT * FROM orders WHERE code=?", (code,)
+        "SELECT * FROM orders WHERE code=?",
+        (code,)
     ).fetchone()
 
     await state.clear()
     await call.answer()
-    await edit(call, payment_text(order), payment_kb())
+
+    await edit(
+        call,
+        payment_text(order),
+        payment_kb()
+    )
 
 
 # ============================================
@@ -798,21 +1219,39 @@ async def pay_sber(call: CallbackQuery, state: FSMContext):
 # ============================================
 
 @dp.callback_query(F.data == "send_screenshot")
-async def ask_screenshot(call: CallbackQuery, state: FSMContext):
+async def ask_screenshot(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     await call.answer()
     await state.set_state(Payment.screenshot)
 
     await send(
         call.from_user.id,
+
         "📤 <b>Отправьте скриншот перевода</b>\n\n"
-        "Пришлите скриншот чека <b>одним сообщением</b> (фото или документ).\n\n"
-        "⚠️ Без скриншота заказ не будет передан администратору.",
-        kb([[btn("Отменить", "home", "❌")]])
+
+        "Пришлите скриншот чека <b>одним "
+        "сообщением</b> (фото или документ).\n\n"
+
+        "⚠️ Без скриншота заказ не будет "
+        "передан администратору.",
+
+        kb([
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
     )
 
 
 @dp.message(Payment.screenshot, F.photo | F.document)
-async def receive_screenshot(message: Message, state: FSMContext):
+async def receive_screenshot(
+    message: Message,
+    state: FSMContext
+):
+
     user_id = message.from_user.id
 
     order = db.execute(
@@ -825,10 +1264,13 @@ async def receive_screenshot(message: Message, state: FSMContext):
     ).fetchone()
 
     if not order:
+
         await state.clear()
+
         await send(
             message.chat.id,
-            "❌ Активный заказ не найден. Оформите заказ заново.",
+            "❌ Активный заказ не найден. "
+            "Оформите заказ заново.",
             back_kb()
         )
         return
@@ -842,6 +1284,7 @@ async def receive_screenshot(message: Message, state: FSMContext):
     )
 
     try:
+
         if message.photo:
             await bot.send_photo(
                 ADMIN_ID,
@@ -856,11 +1299,17 @@ async def receive_screenshot(message: Message, state: FSMContext):
                 caption=admin_caption,
                 reply_markup=admin_order_kb(order["code"])
             )
+
     except TelegramAPIError:
-        logging.exception("Не удалось отправить скриншот админу")
+
+        logging.exception(
+            "Не удалось отправить скриншот админу"
+        )
+
         await send(
             message.chat.id,
-            "❌ Не удалось отправить скриншот. Попробуйте ещё раз.",
+            "❌ Не удалось отправить скриншот. "
+            "Попробуйте ещё раз.",
             back_kb()
         )
         return
@@ -868,23 +1317,35 @@ async def receive_screenshot(message: Message, state: FSMContext):
     db.execute(
         """
         UPDATE orders
-        SET status='processing', admin_notified=1
+        SET status='processing',
+            admin_notified=1
         WHERE code=?
         """,
         (order["code"],)
     )
+
     db.commit()
 
     await send(
         message.chat.id,
+
         "✅ <b>Скриншот получен!</b>\n\n"
+
         f"🧾 Заказ: <code>#{order['code']}</code>\n"
         f"💬 Комментарий: <code>{order['comment']}</code>\n\n"
-        "⏳ Администратор проверит перевод и выдаст заказ.\n\n"
+
+        "⏳ Администратор проверит перевод "
+        "и выдаст заказ.\n\n"
+
         "🔔 Ожидайте уведомления.",
+
         kb([
-            [btn("Мои заказы", "orders", "📦")],
-            [btn("Главное меню", "home", "🏠")]
+            [
+                btn("Мои заказы", "orders", "📦")
+            ],
+            [
+                btn("Главное меню", "home", "🏠")
+            ]
         ])
     )
 
@@ -893,9 +1354,17 @@ async def receive_screenshot(message: Message, state: FSMContext):
 async def screenshot_invalid(message: Message):
     await send(
         message.chat.id,
+
         "❌ <b>Нужен скриншот</b>\n\n"
-        "Отправьте фото или документ с чеком перевода.",
-        kb([[btn("Отменить", "home", "❌")]])
+
+        "Отправьте фото или документ "
+        "с чеком перевода.",
+
+        kb([
+            [
+                btn("Отменить", "home", "❌")
+            ]
+        ])
     )
 
 
@@ -904,54 +1373,90 @@ async def screenshot_invalid(message: Message):
 # ============================================
 
 def admin_order_text(order):
+
     return (
         "🔔 <b>Заказ ожидает проверки</b>\n\n"
+
         f"🧾 Заказ <code>#{order['code']}</code>\n\n"
+
         "<blockquote>"
         f"👤 Покупатель: {esc(order['username'])}\n"
         f"🆔 <code>{order['user_id']}</code>\n\n"
+
         f"📦 {esc(order['product'])}\n"
         f"🎁 {esc(order['recipient'])}\n"
         f"💰 {money(order['amount'])} ₽\n"
         f"💬 Комментарий: <code>{order['comment']}</code>"
         "</blockquote>\n\n"
-        "Проверьте поступление перевода и нажмите кнопку ниже."
+
+        "Проверьте поступление перевода "
+        "и нажмите кнопку ниже."
     )
 
 
-@dp.callback_query(F.data.startswith("done:") | F.data.startswith("reject:"))
+@dp.callback_query(
+    F.data.startswith("done:")
+    | F.data.startswith("reject:")
+)
 async def process_order(call: CallbackQuery):
+
     if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа", show_alert=True)
+
+        await call.answer(
+            "Нет доступа",
+            show_alert=True
+        )
         return
 
     action, code = call.data.split(":", 1)
 
     order = db.execute(
-        "SELECT * FROM orders WHERE code=?", (code,)
+        "SELECT * FROM orders WHERE code=?",
+        (code,)
     ).fetchone()
 
     if not order or order["status"] != "processing":
-        await call.answer("Заказ уже обработан.", show_alert=True)
+
+        await call.answer(
+            "Заказ уже обработан.",
+            show_alert=True
+        )
         return
 
     if action == "done":
+
         status = "done"
         label = "✅ Заказ завершён"
+
     else:
+
         status = "rejected"
         label = "❌ Заказ отклонён"
 
     result = db.execute(
         """
-        UPDATE orders SET status=?
+        UPDATE orders
+        SET status=?
         WHERE code=? AND status='processing'
         """,
         (status, code)
     )
+
+    ticket_added = False
+    if result.rowcount == 1 and status == "done" and contest_is_active():
+        ticket_result = db.execute(
+            """
+            INSERT OR IGNORE INTO contest_tickets(user_id, order_code)
+            VALUES (?, ?)
+            """,
+            (order["user_id"], code)
+        )
+        ticket_added = ticket_result.rowcount == 1
+
     db.commit()
 
     if result.rowcount != 1:
+
         await call.answer("Уже обработано")
         return
 
@@ -959,7 +1464,9 @@ async def process_order(call: CallbackQuery):
 
     await edit(
         call,
+
         f"<b>{label}</b>\n\n"
+
         f"🧾 #{code}\n"
         f"📦 {esc(order['product'])}\n"
         f"👤 {esc(order['recipient'])}\n"
@@ -968,19 +1475,42 @@ async def process_order(call: CallbackQuery):
     )
 
     try:
+
+        ticket_notice = ""
+        if ticket_added:
+            ticket_total = contest_ticket_count(order["user_id"])
+            ticket_notice = (
+                "\n\n🎟 Вам начислен <b>1 билет</b> в розыгрыше!\n"
+                f"Всего у вас билетов: <b>{ticket_total}</b>."
+            )
+
         await send(
             order["user_id"],
+
             f"<b>{label}</b>\n\n"
+
             f"🧾 Номер: <code>#{code}</code>\n\n"
+
             "<blockquote>"
             f"📦 {esc(order['product'])}\n"
             f"🎁 {esc(order['recipient'])}"
             "</blockquote>\n\n"
-            "💙 Спасибо, что выбрали Миллер Stars!",
-            back_kb()
+
+            "💙 Спасибо, что выбрали Миллер Stars!"
+            f"{ticket_notice}",
+
+            kb([
+                [btn("Мои билеты", "my_tickets", "🎟")],
+                [btn("Главное меню", "home", "🏠")]
+            ])
         )
+
     except TelegramAPIError:
-        await send(ADMIN_ID, "❌ Не удалось уведомить пользователя.")
+
+        await send(
+            ADMIN_ID,
+            "❌ Не удалось уведомить пользователя."
+        )
 
 
 # ============================================
@@ -989,6 +1519,7 @@ async def process_order(call: CallbackQuery):
 
 @dp.callback_query(F.data == "profile")
 async def profile(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
 
@@ -998,8 +1529,10 @@ async def profile(call: CallbackQuery, state: FSMContext):
         """
         SELECT
             COUNT(*) AS total,
-            COUNT(CASE WHEN status='done' THEN 1 END) AS done,
-            COUNT(CASE WHEN status='processing' THEN 1 END) AS processing
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing
         FROM orders WHERE user_id=?
         """,
         (uid,)
@@ -1007,16 +1540,22 @@ async def profile(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
+
         "👤 <b>Личный кабинет</b>\n\n"
+
         f"<b>{esc(call.from_user.full_name)}</b>\n"
         f"🆔 <code>{uid}</code>\n\n"
+
         "📊 <b>Ваша статистика</b>\n\n"
+
         "<blockquote>"
         f"📦 Всего заявок: {stats['total']}\n"
         f"✅ Завершено: {stats['done']}\n"
         f"⏳ В обработке: {stats['processing']}"
         "</blockquote>\n\n"
+
         "💙 Спасибо, что выбираете нас!",
+
         kb([
             [btn("История заказов", "orders", "📦")],
             [btn("Поддержка", "support", "💬")],
@@ -1031,6 +1570,7 @@ async def profile(call: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "orders")
 async def orders(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
 
@@ -1051,14 +1591,22 @@ async def orders(call: CallbackQuery, state: FSMContext):
     }
 
     text = "📦 <b>История заказов</b>\n\n"
+
     buttons = []
 
     if not rows:
-        text += "<blockquote>У вас пока нет заказов.</blockquote>"
+
+        text += (
+            "<blockquote>"
+            "У вас пока нет заказов."
+            "</blockquote>"
+        )
 
     for order in rows:
+
         text += (
             f"<b>Заказ #{order['code']}</b>\n"
+
             "<blockquote>"
             f"{esc(order['product'])}\n"
             f"👤 {esc(order['recipient'])}\n"
@@ -1068,6 +1616,7 @@ async def orders(call: CallbackQuery, state: FSMContext):
         )
 
         if order["status"] == "waiting":
+
             buttons.append([
                 btn(
                     f"Оплатить #{order['code']}",
@@ -1076,140 +1625,115 @@ async def orders(call: CallbackQuery, state: FSMContext):
                 )
             ])
 
-    buttons.append([btn("Главное меню", "home", "🏠")])
-    await edit(call, text, kb(buttons))
+    buttons.append([
+        btn("Главное меню", "home", "🏠")
+    ])
+
+    await edit(
+        call,
+        text,
+        kb(buttons)
+    )
 
 
 @dp.callback_query(F.data.startswith("invoice:"))
 async def open_invoice(call: CallbackQuery):
+
     code = call.data.split(":")[1]
 
     order = db.execute(
         """
         SELECT * FROM orders
-        WHERE code=? AND user_id=? AND status='waiting'
+        WHERE code=? AND user_id=?
+        AND status='waiting'
         """,
         (code, call.from_user.id)
     ).fetchone()
 
     if not order:
-        await call.answer("Заказ уже недоступен.", show_alert=True)
+
+        await call.answer(
+            "Заказ уже недоступен.",
+            show_alert=True
+        )
         return
 
     await call.answer()
-    await edit(call, payment_text(order), payment_kb())
+
+    await edit(
+        call,
+        payment_text(order),
+        payment_kb()
+    )
 
 
 # ============================================
-# ПОДДЕРЖКА (ЧЕРЕЗ БОТА)
+# ПОДДЕРЖКА И ИНФОРМАЦИЯ
 # ============================================
 
 @dp.callback_query(F.data == "support")
 async def support(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
-    await state.set_state(Support.waiting)
+
+    rows = []
+
+    if re.fullmatch(r"[A-Za-z0-9_]{4,32}", SUPPORT):
+
+        rows.append([
+            InlineKeyboardButton(
+                text="💬 Написать администратору",
+                url=f"https://t.me/{SUPPORT}"
+            )
+        ])
+
+    rows.append([
+        btn("Главное меню", "home", "🏠")
+    ])
 
     await edit(
         call,
+
         "💬 <b>Служба поддержки</b>\n\n"
-        "Напишите ваш вопрос одним сообщением.\n\n"
+
+        "Возникли вопросы по заказу?\n\n"
+
         "<blockquote>"
-        "Администратор ответит вам прямо в этом чате."
+        "При обращении укажите номер заказа."
         "</blockquote>\n\n"
-        "🔐 Никому не сообщайте пароли и коды входа в Telegram.",
-        kb([[btn("Отменить", "home", "❌")]])
+
+        "🔐 Никому не сообщайте пароли "
+        "и коды входа в Telegram.",
+
+        kb(rows)
     )
 
-
-@dp.message(Support.waiting)
-async def support_message(message: Message, state: FSMContext):
-    text = (message.text or "").strip()
-
-    if not text:
-        await send(
-            message.chat.id,
-            "❌ Отправьте текстовое сообщение.",
-            kb([[btn("Отменить", "home", "❌")]])
-        )
-        return
-
-    await state.clear()
-
-    username = (
-        f"@{message.from_user.username}"
-        if message.from_user.username
-        else "без username"
-    )
-
-    db.execute(
-        """
-        INSERT INTO support_tickets (user_id, username, message_text)
-        VALUES (?, ?, ?)
-        """,
-        (message.from_user.id, username, text)
-    )
-    db.commit()
-
-    ticket_id = db.execute(
-        "SELECT last_insert_rowid()"
-    ).fetchone()[0]
-
-    admin_text = (
-        "💬 <b>Новое сообщение в поддержку</b>\n\n"
-        f"🧾 Тикет: <code>#{ticket_id}</code>\n\n"
-        "<blockquote>"
-        f"👤 {esc(username)}\n"
-        f"🆔 <code>{message.from_user.id}</code>\n\n"
-        f"{esc(text)}"
-        "</blockquote>\n\n"
-        "Ответьте <b>реплаем</b> на это сообщение — ответ уйдёт пользователю."
-    )
-
-    try:
-        sent = await send(
-            ADMIN_ID,
-            admin_text,
-            kb([[btn("Ответить", f"reply_support:{ticket_id}", "↩️")]])
-        )
-
-        db.execute(
-            "UPDATE support_tickets SET admin_msg_id=? WHERE id=?",
-            (sent.message_id, ticket_id)
-        )
-        db.commit()
-    except TelegramAPIError:
-        logging.exception("Не удалось отправить тикет админу")
-
-    await send(
-        message.chat.id,
-        "✅ <b>Сообщение отправлено!</b>\n\n"
-        "Администратор ответит вам в этом чате.\n\n"
-        "🔔 Ожидайте ответа.",
-        kb([[btn("Главное меню", "home", "🏠")]])
-    )
-
-
-# ============================================
-# ИНФОРМАЦИЯ
-# ============================================
 
 @dp.callback_query(F.data == "info")
 async def info(call: CallbackQuery, state: FSMContext):
+
     await state.clear()
     await call.answer()
 
     await edit(
         call,
+
         "💫 <b>Миллер Stars</b>\n\n"
+
         "<blockquote>"
         "⭐ Звёзды от 50 шт.\n"
         "💎 Premium от 3 месяцев\n"
         "🎁 Покупки для друзей\n"
         "💬 Поддержка пользователей"
         "</blockquote>\n\n"
+
         "💳 Оплата переводом на Сбер.\n\n"
-        "После перевода отправьте скриншот с комментарием — администратор проверит и выдаст заказ.",
+
+        "После перевода отправьте скриншот "
+        "с комментарием — администратор "
+        "проверит и выдаст заказ.",
+
         back_kb()
     )
 
@@ -1233,11 +1757,12 @@ def admin_menu():
             btn("Найти заказ", "admin_find", "🔎")
         ],
         [
-            btn("Тикеты поддержки", "admin_tickets", "💬")
-        ],
-        [
             btn("Экспорт CSV", "admin_export", "📋"),
             btn("Рассылка", "admin_broadcast", "📢")
+        ],
+        [
+            btn("Пост конкурса", "contest_setup", "🎁"),
+            btn("Разослать конкурс", "contest_send", "📢")
         ],
         [
             btn("Очистить отклонённые", "admin_cleanup", "🗑")
@@ -1253,6 +1778,7 @@ def admin_menu():
 
 
 def period_filter_sql(period):
+    """Возвращает SQL-условие по created_at для периода."""
     now = datetime.utcnow()
 
     if period == "day":
@@ -1261,7 +1787,7 @@ def period_filter_sql(period):
         start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     elif period == "year":
         start = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-    else:
+    else:  # all
         return "", ()
 
     return "AND created_at >= ?", (start.strftime("%Y-%m-%d %H:%M:%S"),)
@@ -1277,6 +1803,7 @@ def period_label(period):
 
 
 def calc_turnover(period):
+    """Оборот = сумма amount всех done-заказов за период."""
     cond, params = period_filter_sql(period)
 
     row = db.execute(
@@ -1294,6 +1821,11 @@ def calc_turnover(period):
 
 
 def calc_profit(period):
+    """
+    Выручка = (сумма продаж) - (себестоимость).
+    Для Stars: маржа = STAR_PRICE - STAR_COST за каждую звезду.
+    Для Premium: маржа = PREMIUM[m] - PREMIUM_COST[m].
+    """
     cond, params = period_filter_sql(period)
 
     rows = db.execute(
@@ -1341,44 +1873,67 @@ def calc_profit(period):
 
 def admin_turnover_kb():
     return kb([
-        [btn("День", "turnover:day", "📅"), btn("Месяц", "turnover:month", "📅")],
-        [btn("Год", "turnover:year", "📅"), btn("Всё время", "turnover:all", "📅")],
-        [btn("Назад", "admin_menu", "⬅️")]
+        [
+            btn("День", "turnover:day", "📅"),
+            btn("Месяц", "turnover:month", "📅")
+        ],
+        [
+            btn("Год", "turnover:year", "📅"),
+            btn("Всё время", "turnover:all", "📅")
+        ],
+        [
+            btn("Назад", "admin_menu", "⬅️")
+        ]
     ])
 
 
 def admin_profit_kb():
     return kb([
-        [btn("День", "profit:day", "📅"), btn("Месяц", "profit:month", "📅")],
-        [btn("Год", "profit:year", "📅"), btn("Всё время", "profit:all", "📅")],
-        [btn("Назад", "admin_menu", "⬅️")]
+        [
+            btn("День", "profit:day", "📅"),
+            btn("Месяц", "profit:month", "📅")
+        ],
+        [
+            btn("Год", "profit:year", "📅"),
+            btn("Всё время", "profit:all", "📅")
+        ],
+        [
+            btn("Назад", "admin_menu", "⬅️")
+        ]
     ])
 
 
 def turnover_text(period):
     cnt, total = calc_turnover(period)
+
     return (
         f"📊 <b>Оборот {period_label(period)}</b>\n\n"
+
         "<blockquote>"
         f"🧾 Завершённых заказов: {cnt}\n"
         f"💰 Сумма: {money(total)} ₽"
         "</blockquote>\n\n"
+
         "<i>Учитываются только заказы со статусом «Выполнен».</i>"
     )
 
 
 def profit_text(period):
     p = calc_profit(period)
+
     return (
         f"💰 <b>Выручка {period_label(period)}</b>\n\n"
+
         "<blockquote>"
         f"🧾 Заказов: {p['orders']}\n"
         f"⭐ Звёзд продано: {p['stars']}\n"
         f"💎 Premium продано: {p['premium']}\n\n"
+
         f"💵 Продажи: {money(p['revenue'])} ₽\n"
         f"📉 Себестоимость: {money(p['cost'])} ₽\n"
         f"✅ <b>Чистая прибыль: {money(p['profit'])} ₽</b>"
         "</blockquote>\n\n"
+
         "<i>Звёзды: покупка 1,40 ₽ / продажа 1,50 ₽.<br/>"
         "Premium: себестоимость 1 000 / 1 300 / 2 200 ₽.</i>"
     )
@@ -1386,21 +1941,28 @@ def profit_text(period):
 
 @dp.message(Command("admin"))
 async def admin_panel(message: Message, state: FSMContext):
+
     if message.from_user.id != ADMIN_ID:
         return
 
     await state.clear()
 
-    users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    users = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
 
     stats = db.execute(
         """
         SELECT
             COUNT(*) AS total,
-            COUNT(CASE WHEN status='waiting' THEN 1 END) AS waiting,
-            COUNT(CASE WHEN status='processing' THEN 1 END) AS processing,
-            COUNT(CASE WHEN status='done' THEN 1 END) AS done,
-            COUNT(CASE WHEN status='rejected' THEN 1 END) AS rejected
+            COUNT(CASE WHEN status='waiting'
+                THEN 1 END) AS waiting,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing,
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='rejected'
+                THEN 1 END) AS rejected
         FROM orders
         """
     ).fetchone()
@@ -1410,7 +1972,9 @@ async def admin_panel(message: Message, state: FSMContext):
 
     await send(
         ADMIN_ID,
+
         "👑 <b>Миллер Stars | Админ-панель</b>\n\n"
+
         "<blockquote>"
         f"👤 Пользователей: {users}\n"
         f"📦 Всего заявок: {stats['total']}\n"
@@ -1419,18 +1983,22 @@ async def admin_panel(message: Message, state: FSMContext):
         f"✅ Завершено: {stats['done']}\n"
         f"❌ Отклонено: {stats['rejected']}"
         "</blockquote>\n\n"
+
         "<blockquote>"
         f"📊 Оборот (всё время): {money(turn_total)} ₽\n"
         f"💰 Прибыль (всё время): {money(p_all['profit'])} ₽"
         "</blockquote>\n\n"
+
         f"🎨 Эмодзи: {len(EMOJIS)}/{len(EMOJI_NAMES)}\n"
         f"💳 Оплата: Сбер {SBER_PHONE}",
+
         admin_menu()
     )
 
 
 @dp.callback_query(F.data == "admin_menu")
 async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1438,16 +2006,22 @@ async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await call.answer()
 
-    users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    users = db.execute(
+        "SELECT COUNT(*) FROM users"
+    ).fetchone()[0]
 
     stats = db.execute(
         """
         SELECT
             COUNT(*) AS total,
-            COUNT(CASE WHEN status='waiting' THEN 1 END) AS waiting,
-            COUNT(CASE WHEN status='processing' THEN 1 END) AS processing,
-            COUNT(CASE WHEN status='done' THEN 1 END) AS done,
-            COUNT(CASE WHEN status='rejected' THEN 1 END) AS rejected
+            COUNT(CASE WHEN status='waiting'
+                THEN 1 END) AS waiting,
+            COUNT(CASE WHEN status='processing'
+                THEN 1 END) AS processing,
+            COUNT(CASE WHEN status='done'
+                THEN 1 END) AS done,
+            COUNT(CASE WHEN status='rejected'
+                THEN 1 END) AS rejected
         FROM orders
         """
     ).fetchone()
@@ -1457,7 +2031,9 @@ async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
+
         "👑 <b>Миллер Stars | Админ-панель</b>\n\n"
+
         "<blockquote>"
         f"👤 Пользователей: {users}\n"
         f"📦 Всего заявок: {stats['total']}\n"
@@ -1466,18 +2042,22 @@ async def admin_menu_cb(call: CallbackQuery, state: FSMContext):
         f"✅ Завершено: {stats['done']}\n"
         f"❌ Отклонено: {stats['rejected']}"
         "</blockquote>\n\n"
+
         "<blockquote>"
         f"📊 Оборот (всё время): {money(turn_total)} ₽\n"
         f"💰 Прибыль (всё время): {money(p_all['profit'])} ₽"
         "</blockquote>\n\n"
+
         f"🎨 Эмодзи: {len(EMOJIS)}/{len(EMOJI_NAMES)}\n"
         f"💳 Оплата: Сбер {SBER_PHONE}",
+
         admin_menu()
     )
 
 
 @dp.callback_query(F.data == "admin_turnover")
 async def admin_turnover(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1487,13 +2067,18 @@ async def admin_turnover(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
-        "📊 <b>Оборот</b>\n\nВыберите период:",
+
+        "📊 <b>Оборот</b>\n\n"
+
+        "Выберите период:",
+
         admin_turnover_kb()
     )
 
 
 @dp.callback_query(F.data.startswith("turnover:"))
 async def turnover_period(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1505,11 +2090,17 @@ async def turnover_period(call: CallbackQuery, state: FSMContext):
         return
 
     await call.answer()
-    await edit(call, turnover_text(period), admin_turnover_kb())
+
+    await edit(
+        call,
+        turnover_text(period),
+        admin_turnover_kb()
+    )
 
 
 @dp.callback_query(F.data == "admin_profit")
 async def admin_profit(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1519,13 +2110,18 @@ async def admin_profit(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
-        "💰 <b>Выручка</b>\n\nВыберите период:",
+
+        "💰 <b>Выручка</b>\n\n"
+
+        "Выберите период:",
+
         admin_profit_kb()
     )
 
 
 @dp.callback_query(F.data.startswith("profit:"))
 async def profit_period(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1537,11 +2133,17 @@ async def profit_period(call: CallbackQuery, state: FSMContext):
         return
 
     await call.answer()
-    await edit(call, profit_text(period), admin_profit_kb())
+
+    await edit(
+        call,
+        profit_text(period),
+        admin_profit_kb()
+    )
 
 
 @dp.callback_query(F.data == "admin_orders")
 async def admin_orders(call: CallbackQuery):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1552,6 +2154,7 @@ async def admin_orders(call: CallbackQuery):
 
 @dp.callback_query(F.data == "admin_pending")
 async def admin_pending(call: CallbackQuery):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1561,6 +2164,7 @@ async def admin_pending(call: CallbackQuery):
 
 
 async def show_pending():
+
     rows = db.execute(
         """
         SELECT * FROM orders
@@ -1570,26 +2174,34 @@ async def show_pending():
     ).fetchall()
 
     if not rows:
-        await send(ADMIN_ID, "✅ Все заказы обработаны!")
+
+        await send(
+            ADMIN_ID,
+            "✅ Все заказы обработаны!"
+        )
         return
 
     for order in rows:
+
         await send(
             ADMIN_ID,
             admin_order_text(order),
             admin_order_kb(order["code"])
         )
+
         await asyncio.sleep(0.2)
 
 
 @dp.message(Command("pending"))
 async def pending(message: Message):
+
     if message.from_user.id == ADMIN_ID:
         await show_pending()
 
 
 @dp.callback_query(F.data == "admin_users")
 async def admin_users(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1621,8 +2233,11 @@ async def admin_users(call: CallbackQuery, state: FSMContext):
     else:
         for row in rows:
             username = (
-                f"@{row['username']}" if row["username"] else "без username"
+                f"@{row['username']}"
+                if row["username"]
+                else "без username"
             )
+
             text += (
                 f"<b>{esc(username)}</b>\n"
                 "<blockquote>"
@@ -1633,11 +2248,18 @@ async def admin_users(call: CallbackQuery, state: FSMContext):
                 "</blockquote>\n\n"
             )
 
-    await edit(call, text, kb([[btn("Назад", "admin_menu", "⬅️")]]))
+    await edit(
+        call,
+        text,
+        kb([
+            [btn("Назад", "admin_menu", "⬅️")]
+        ])
+    )
 
 
 @dp.callback_query(F.data == "admin_find")
 async def admin_find(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1647,15 +2269,24 @@ async def admin_find(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
+
         "🔎 <b>Поиск заказа</b>\n\n"
+
         "Введите номер заказа (например, <code>123456</code>)\n"
         "или комментарий (4 цифры).",
-        kb([[btn("Назад", "admin_menu", "⬅️")]])
+
+        kb([
+            [btn("Назад", "admin_menu", "⬅️")]
+        ])
     )
 
 
 @dp.message(AdminStates.find_order)
-async def admin_find_input(message: Message, state: FSMContext):
+async def admin_find_input(
+    message: Message,
+    state: FSMContext
+):
+
     if message.from_user.id != ADMIN_ID:
         return
 
@@ -1682,7 +2313,9 @@ async def admin_find_input(message: Message, state: FSMContext):
 
     await send(
         ADMIN_ID,
+
         f"🔎 <b>Заказ #{order['code']}</b>\n\n"
+
         "<blockquote>"
         f"👤 {esc(order['username'])}\n"
         f"🆔 <code>{order['user_id']}</code>\n\n"
@@ -1693,12 +2326,14 @@ async def admin_find_input(message: Message, state: FSMContext):
         f"📅 {esc(order['created_at'])}\n"
         f"📌 Статус: {esc(order['status'])}"
         "</blockquote>",
+
         kb([[btn("Назад", "admin_menu", "⬅️")]])
     )
 
 
 @dp.callback_query(F.data == "admin_export")
 async def admin_export(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1745,8 +2380,171 @@ async def admin_export(call: CallbackQuery, state: FSMContext):
     )
 
 
+async def send_contest_post(chat_id, photo_id, caption):
+    """Отправляет сохранённый конкурсный пост с кнопкой просмотра билетов."""
+    markup = kb([[btn("Мои билеты", "my_tickets", "🎟")]])
+    try:
+        return await bot.send_photo(
+            chat_id,
+            photo_id,
+            caption=design(caption),
+            reply_markup=markup
+        )
+    except TelegramBadRequest:
+        # Повтор без форматирования и кастомных атрибутов, если HTML не прошёл.
+        return await bot.send_photo(
+            chat_id,
+            photo_id,
+            caption=caption,
+            parse_mode=None,
+            reply_markup=plain_keyboard(markup)
+        )
+
+
+async def broadcast_contest_post():
+    if not contest_is_active():
+        await send(ADMIN_ID, "⏰ Конкурс уже завершён. Рассылка отключена.")
+        return
+
+    post = get_contest_post()
+    if not post:
+        await send(
+            ADMIN_ID,
+            "❌ Пост конкурса ещё не сохранён. Используйте /contest_setup и отправьте фото с подписью."
+        )
+        return
+
+    photo_id, caption = post
+    users = db.execute("SELECT user_id FROM users ORDER BY user_id").fetchall()
+    sent = 0
+    failed = 0
+
+    status_msg = await send(
+        ADMIN_ID,
+        f"📢 Начинаю рассылку конкурсного поста: 0/{len(users)}"
+    )
+
+    for i, row in enumerate(users, 1):
+        try:
+            await send_contest_post(row["user_id"], photo_id, caption)
+            sent += 1
+        except TelegramAPIError:
+            failed += 1
+            logging.exception("Не удалось отправить конкурсный пост user_id=%s", row["user_id"])
+
+        if i % 20 == 0:
+            try:
+                await status_msg.edit_text(
+                    f"📢 Рассылка конкурсного поста: {i}/{len(users)}"
+                )
+            except TelegramBadRequest:
+                pass
+
+        await asyncio.sleep(0.05)
+
+    await send(
+        ADMIN_ID,
+        "📢 <b>Рассылка конкурса завершена</b>\n\n"
+        "<blockquote>"
+        f"✅ Доставлено: {sent}\n"
+        f"❌ Ошибок: {failed}\n"
+        f"👥 Всего получателей: {len(users)}"
+        "</blockquote>"
+    )
+
+
+@dp.message(Command("contest_setup"))
+async def contest_setup_command(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    await state.clear()
+    await state.set_state(AdminStates.contest_post)
+    await send(
+        ADMIN_ID,
+        "🎁 <b>Настройка поста конкурса</b>\n\n"
+        "Отправьте одним сообщением <b>фото с текстом в подписи</b>.\n"
+        "Сохранённый пост можно будет повторно отправлять командой /contest_send.\n\n"
+        "Для отмены отправьте /cancel."
+    )
+
+
+@dp.message(AdminStates.contest_post, F.photo)
+async def save_contest_post_message(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    caption = (message.caption or "").strip()
+    if not caption:
+        await send(ADMIN_ID, "❌ Добавьте текст в подпись к фотографии и отправьте её ещё раз.")
+        return
+
+    photo_id = message.photo[-1].file_id
+    save_contest_post(photo_id, caption)
+    await state.clear()
+
+    await send(
+        ADMIN_ID,
+        "✅ <b>Пост конкурса сохранён!</b>\n\n"
+        "Теперь отправляйте его всем пользователям командой /contest_send.\n"
+        "Повторная рассылка использует этот же текст и фотографию."
+    )
+
+
+@dp.message(AdminStates.contest_post)
+async def contest_post_invalid(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    if (message.text or "").strip().lower() in {"/cancel", "отмена"}:
+        await state.clear()
+        await send(ADMIN_ID, "Настройка поста конкурса отменена.")
+        return
+
+    await send(
+        ADMIN_ID,
+        "❌ Нужно отправить именно фотографию и добавить текст в её подпись.\n"
+        "Для отмены отправьте /cancel."
+    )
+
+
+@dp.message(Command("contest_send"))
+async def contest_send_command(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await broadcast_contest_post()
+
+
+@dp.callback_query(F.data == "contest_setup")
+async def contest_setup_button(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+
+    await call.answer()
+    await state.clear()
+    await state.set_state(AdminStates.contest_post)
+    await edit(
+        call,
+        "🎁 <b>Настройка поста конкурса</b>\n\n"
+        "Отправьте одним сообщением <b>фото с текстом в подписи</b>.\n"
+        "После сохранения используйте /contest_send для рассылки.\n\n"
+        "Для отмены отправьте /cancel."
+    )
+
+
+@dp.callback_query(F.data == "contest_send")
+async def contest_send_button(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    await call.answer("Запускаю рассылку")
+    await broadcast_contest_post()
+
+
 @dp.callback_query(F.data == "admin_broadcast")
 async def admin_broadcast(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1756,15 +2554,25 @@ async def admin_broadcast(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
+
         "📢 <b>Рассылка</b>\n\n"
+
         "Отправьте текст сообщения, которое получат все пользователи.\n\n"
+
         "⚠️ Поддерживается HTML-разметка.",
-        kb([[btn("Отменить", "admin_menu", "❌")]])
+
+        kb([
+            [btn("Отменить", "admin_menu", "❌")]
+        ])
     )
 
 
 @dp.message(AdminStates.broadcast)
-async def admin_broadcast_send(message: Message, state: FSMContext):
+async def admin_broadcast_send(
+    message: Message,
+    state: FSMContext
+):
+
     if message.from_user.id != ADMIN_ID:
         return
 
@@ -1780,11 +2588,17 @@ async def admin_broadcast_send(message: Message, state: FSMContext):
 
     await state.clear()
 
-    users = db.execute("SELECT user_id FROM users").fetchall()
+    users = db.execute(
+        "SELECT user_id FROM users"
+    ).fetchall()
+
     sent = 0
     failed = 0
 
-    status_msg = await send(ADMIN_ID, f"📢 Отправляем... 0/{len(users)}")
+    status_msg = await send(
+        ADMIN_ID,
+        f"📢 Отправляем... 0/{len(users)}"
+    )
 
     for i, row in enumerate(users, 1):
         try:
@@ -1805,17 +2619,21 @@ async def admin_broadcast_send(message: Message, state: FSMContext):
 
     await send(
         ADMIN_ID,
+
         "📢 <b>Рассылка завершена</b>\n\n"
+
         "<blockquote>"
         f"✅ Отправлено: {sent}\n"
         f"❌ Ошибок: {failed}"
         "</blockquote>",
+
         kb([[btn("Назад", "admin_menu", "⬅️")]])
     )
 
 
 @dp.callback_query(F.data == "admin_cleanup")
 async def admin_cleanup(call: CallbackQuery, state: FSMContext):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
@@ -1837,185 +2655,45 @@ async def admin_cleanup(call: CallbackQuery, state: FSMContext):
 
     await edit(
         call,
-        "🗑 <b>Очистка</b>\n\n"
+
+        f"🗑 <b>Очистка</b>\n\n"
+
         f"Найдено отклонённых заказов: <b>{count}</b>.\n\n"
+
         "Удалить их из базы?",
+
         kb([
-            [btn("Да, удалить", "cleanup_yes", "✅"), btn("Отмена", "admin_menu", "❌")]
+            [
+                btn("Да, удалить", "cleanup_yes", "✅"),
+                btn("Отмена", "admin_menu", "❌")
+            ]
         ])
     )
 
 
 @dp.callback_query(F.data == "cleanup_yes")
 async def cleanup_yes(call: CallbackQuery):
+
     if call.from_user.id != ADMIN_ID:
         await call.answer("Нет доступа")
         return
 
     await call.answer()
 
-    result = db.execute("DELETE FROM orders WHERE status='rejected'")
+    result = db.execute(
+        "DELETE FROM orders WHERE status='rejected'"
+    )
+
     db.commit()
 
     await edit(
         call,
-        "🗑 <b>Очистка завершена</b>\n\n"
+
+        f"🗑 <b>Очистка завершена</b>\n\n"
+
         f"Удалено заказов: <b>{result.rowcount}</b>.",
+
         kb([[btn("Назад", "admin_menu", "⬅️")]])
-    )
-
-
-# ============================================
-# АДМИН: ТИКЕТЫ ПОДДЕРЖКИ
-# ============================================
-
-@dp.callback_query(F.data == "admin_tickets")
-async def admin_tickets(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа")
-        return
-
-    await state.clear()
-    await call.answer()
-
-    rows = db.execute(
-        """
-        SELECT * FROM support_tickets
-        ORDER BY id DESC LIMIT 20
-        """
-    ).fetchall()
-
-    text = "💬 <b>Тикеты поддержки</b>\n\n"
-    buttons = []
-
-    if not rows:
-        text += "<blockquote>Тикетов пока нет.</blockquote>"
-    else:
-        for ticket in rows:
-            status = (
-                "✅ Отвечен"
-                if ticket["status"] == "answered"
-                else "⏳ Открыт"
-            )
-
-            text += (
-                f"<b>#{ticket['id']}</b> · {esc(ticket['username'])}\n"
-                "<blockquote>"
-                f"{esc(ticket['message_text'][:80])}\n"
-                f"{status}"
-                "</blockquote>\n\n"
-            )
-
-            if ticket["status"] == "open":
-                buttons.append([
-                    btn(
-                        f"Ответить #{ticket['id']}",
-                        f"reply_support:{ticket['id']}",
-                        "↩️"
-                    )
-                ])
-
-    buttons.append([btn("Назад", "admin_menu", "⬅️")])
-
-    await edit(call, text, kb(buttons))
-
-
-@dp.callback_query(F.data.startswith("reply_support:"))
-async def admin_reply_start(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id != ADMIN_ID:
-        await call.answer("Нет доступа")
-        return
-
-    ticket_id = call.data.split(":")[1]
-
-    ticket = db.execute(
-        "SELECT * FROM support_tickets WHERE id=?",
-        (ticket_id,)
-    ).fetchone()
-
-    if not ticket:
-        await call.answer("Тикет не найден", show_alert=True)
-        return
-
-    await call.answer()
-    await state.set_state(AdminStates.reply_support)
-    await state.update_data(ticket_id=ticket_id)
-
-    await send(
-        ADMIN_ID,
-        f"↩️ <b>Ответ на тикет #{ticket_id}</b>\n\n"
-        f"👤 {esc(ticket['username'])}\n\n"
-        "<blockquote>"
-        f"{esc(ticket['message_text'])}"
-        "</blockquote>\n\n"
-        "Напишите ответ одним сообщением.",
-        kb([[btn("Отменить", "admin_menu", "❌")]])
-    )
-
-
-@dp.message(AdminStates.reply_support)
-async def admin_reply_send(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    text = (message.text or "").strip()
-
-    if not text:
-        await send(
-            ADMIN_ID,
-            "❌ Отправьте текст.",
-            kb([[btn("Отменить", "admin_menu", "❌")]])
-        )
-        return
-
-    data = await state.get_data()
-    ticket_id = data.get("ticket_id")
-
-    ticket = db.execute(
-        "SELECT * FROM support_tickets WHERE id=?",
-        (ticket_id,)
-    ).fetchone()
-
-    await state.clear()
-
-    if not ticket:
-        await send(
-            ADMIN_ID,
-            "❌ Тикет не найден.",
-            kb([[btn("Назад", "admin_menu", "⬅️")]])
-        )
-        return
-
-    try:
-        await send(
-            ticket["user_id"],
-            "💬 <b>Ответ поддержки</b>\n\n"
-            f"🧾 Тикет: <code>#{ticket_id}</code>\n\n"
-            "<blockquote>"
-            f"{esc(text)}"
-            "</blockquote>\n\n"
-            "💙 Миллер Stars",
-            kb([[btn("Главное меню", "home", "🏠")]])
-        )
-    except TelegramAPIError:
-        await send(
-            ADMIN_ID,
-            "❌ Не удалось отправить ответ пользователю.",
-            kb([[btn("Назад", "admin_menu", "⬅️")]])
-        )
-        return
-
-    db.execute(
-        "UPDATE support_tickets SET status='answered' WHERE id=?",
-        (ticket_id,)
-    )
-    db.commit()
-
-    await send(
-        ADMIN_ID,
-        f"✅ <b>Ответ отправлен</b>\n\n"
-        f"🧾 Тикет: <code>#{ticket_id}</code>\n"
-        f"👤 {esc(ticket['username'])}"
     )
 
 
@@ -2024,72 +2702,134 @@ async def admin_reply_send(message: Message, state: FSMContext):
 # ============================================
 
 def emoji_keyboard():
+
     rows = []
+
     items = list(EMOJI_NAMES.items())
 
     for i in range(0, len(items), 2):
+
         row = []
-        for index in range(i, min(i + 2, len(items))):
+
+        for index in range(
+            i,
+            min(i + 2, len(items))
+        ):
+
             emoji, name = items[index]
+
             mark = " ✓" if emoji in EMOJIS else ""
-            row.append(btn(name + mark, f"setemoji:{index}", emoji))
+
+            row.append(
+                btn(
+                    name + mark,
+                    f"setemoji:{index}",
+                    emoji
+                )
+            )
+
         rows.append(row)
 
-    rows.append([btn("Предпросмотр", "emoji_preview", "💫")])
-    rows.append([btn("Главное меню", "home", "🏠")])
+    rows.append([
+        btn(
+            "Предпросмотр",
+            "emoji_preview",
+            "💫"
+        )
+    ])
+
+    rows.append([
+        btn(
+            "Главное меню",
+            "home",
+            "🏠"
+        )
+    ])
 
     return kb(rows)
 
 
 def emoji_panel_text():
+
     return (
         "🎨 <b>Premium-эмодзи</b>\n\n"
-        f"Установлено: <b>{len(EMOJIS)}/{len(EMOJI_NAMES)}</b>\n\n"
+
+        f"Установлено: "
+        f"<b>{len(EMOJIS)}/{len(EMOJI_NAMES)}</b>\n\n"
+
         "<blockquote>"
         "1. Выберите иконку.\n"
         "2. Отправьте Premium-эмодзи.\n"
         "3. Бот сохранит анимацию."
         "</blockquote>\n\n"
+
         "✓ — уже установлен."
     )
 
 
 @dp.message(Command("emoji"))
-async def emoji_command(message: Message, state: FSMContext):
+async def emoji_command(
+    message: Message,
+    state: FSMContext
+):
+
     if message.from_user.id != ADMIN_ID:
         return
 
     await state.clear()
-    await send(ADMIN_ID, emoji_panel_text(), emoji_keyboard())
+
+    await send(
+        ADMIN_ID,
+        emoji_panel_text(),
+        emoji_keyboard()
+    )
 
 
 @dp.callback_query(F.data == "admin_emoji")
-async def emoji_panel(call: CallbackQuery, state: FSMContext):
+async def emoji_panel(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     if call.from_user.id != ADMIN_ID:
+
         await call.answer("Нет доступа")
         return
 
     await state.clear()
     await call.answer()
-    await edit(call, emoji_panel_text(), emoji_keyboard())
+
+    await edit(
+        call,
+        emoji_panel_text(),
+        emoji_keyboard()
+    )
 
 
 @dp.callback_query(F.data.startswith("setemoji:"))
-async def choose_emoji(call: CallbackQuery, state: FSMContext):
+async def choose_emoji(
+    call: CallbackQuery,
+    state: FSMContext
+):
+
     if call.from_user.id != ADMIN_ID:
+
         await call.answer("Нет доступа")
         return
 
     raw = call.data.split(":")[1]
 
     if not raw.isdigit():
+
         await call.answer("Ошибка")
         return
 
     index = int(raw)
+
     items = list(EMOJI_NAMES.items())
 
     if index >= len(items):
+
         await call.answer("Ошибка")
         return
 
@@ -2097,35 +2837,63 @@ async def choose_emoji(call: CallbackQuery, state: FSMContext):
 
     await state.clear()
     await call.answer()
+
     await state.set_state(EmojiSetup.waiting)
-    await state.update_data(target=emoji)
+
+    await state.update_data(
+        target=emoji
+    )
 
     await edit(
         call,
+
         "🎨 <b>Установка Premium-эмодзи</b>\n\n"
+
         f"Раздел: <b>{name}</b>\n"
         f"Стандартная иконка: {emoji}\n\n"
-        "Отправьте понравившийся анимированный Premium-эмодзи одним сообщением.",
-        kb([[btn("Отменить", "admin_emoji", "❌")]])
+
+        "Отправьте понравившийся "
+        "анимированный Premium-эмодзи "
+        "одним сообщением.",
+
+        kb([
+            [
+                btn(
+                    "Отменить",
+                    "admin_emoji",
+                    "❌"
+                )
+            ]
+        ])
     )
 
 
 @dp.message(Command("resetemoji"))
-async def reset_emoji(message: Message, state: FSMContext):
+async def reset_emoji(
+    message: Message,
+    state: FSMContext
+):
+
     if message.from_user.id != ADMIN_ID:
         return
 
     await state.clear()
+
     EMOJIS.clear()
     save_emojis()
 
-    await message.answer("Настройки Premium-эмодзи сброшены.")
+    await message.answer(
+        "Настройки Premium-эмодзи сброшены."
+    )
 
 
 def preview_text():
+
     return (
         "💫 <b>Миллер Stars</b>\n\n"
+
         "👋 Добро пожаловать!\n\n"
+
         "<blockquote>"
         "⭐ Telegram Stars\n"
         "💎 Telegram Premium\n"
@@ -2133,29 +2901,39 @@ def preview_text():
         "💰 Стоимость заказа\n"
         "🎁 Подарки друзьям"
         "</blockquote>\n\n"
+
         "👤 Личный кабинет\n"
         "📦 Мои заказы\n"
         "💬 Поддержка\n"
         "👑 Админ-панель\n\n"
+
         "💳 Оплата заказа\n"
         "⏳ Обрабатывается\n"
         "✅ Выполнен\n"
         "❌ Отклонён\n\n"
+
         "💙 Спасибо, что выбираете нас!"
     )
 
 
 @dp.message(Command("testemoji"))
 async def test_emoji(message: Message):
+
     if message.from_user.id != ADMIN_ID:
         return
 
-    await send(ADMIN_ID, preview_text(), main_kb())
+    await send(
+        ADMIN_ID,
+        preview_text(),
+        main_kb()
+    )
 
 
 @dp.callback_query(F.data == "emoji_preview")
 async def emoji_preview(call: CallbackQuery):
+
     if call.from_user.id != ADMIN_ID:
+
         await call.answer("Нет доступа")
         return
 
@@ -2163,27 +2941,51 @@ async def emoji_preview(call: CallbackQuery):
 
     await edit(
         call,
+
         preview_text(),
+
         kb([
-            [btn("Настроить эмодзи", "admin_emoji", "🎨")],
-            [btn("Главное меню", "home", "🏠")]
+            [
+                btn(
+                    "Настроить эмодзи",
+                    "admin_emoji",
+                    "🎨"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
         ])
     )
 
 
 @dp.message(EmojiSetup.waiting)
-async def receive_emoji(message: Message, state: FSMContext):
+async def receive_emoji(
+    message: Message,
+    state: FSMContext
+):
+
     if message.from_user.id != ADMIN_ID:
         return
 
     data = await state.get_data()
+
     target = data.get("target")
 
     if target not in EMOJI_NAMES:
+
         await state.clear()
         return
 
-    entities = message.entities or message.caption_entities or []
+    entities = (
+        message.entities
+        or message.caption_entities
+        or []
+    )
 
     emoji_id = next(
         (
@@ -2202,29 +3004,63 @@ async def receive_emoji(message: Message, state: FSMContext):
         emoji_id = message.sticker.custom_emoji_id
 
     if not emoji_id:
+
         await message.answer(
             "❌ Premium-эмодзи не обнаружен.\n\n"
-            "Отправьте кастомный эмодзи из панели Telegram.",
-            reply_markup=kb([[btn("Отменить", "admin_emoji")]])
+            "Отправьте кастомный эмодзи "
+            "из панели Telegram.",
+
+            reply_markup=kb([
+                [
+                    btn(
+                        "Отменить",
+                        "admin_emoji"
+                    )
+                ]
+            ])
         )
         return
 
     EMOJIS[target] = str(emoji_id)
+
     save_emojis()
 
     await state.clear()
 
     await send(
         ADMIN_ID,
+
         "✅ <b>Premium-эмодзи сохранён!</b>\n\n"
+
         f"Название: {EMOJI_NAMES[target]}\n"
         f"Предпросмотр: {target}\n\n"
+
         f"ID: <code>{emoji_id}</code>\n\n"
+
         "Настройки сохранены.",
+
         kb([
-            [btn("Установить следующий", "admin_emoji", "🎨")],
-            [btn("Предпросмотр", "emoji_preview", "💫")],
-            [btn("Главное меню", "home", "🏠")]
+            [
+                btn(
+                    "Установить следующий",
+                    "admin_emoji",
+                    "🎨"
+                )
+            ],
+            [
+                btn(
+                    "Предпросмотр",
+                    "emoji_preview",
+                    "💫"
+                )
+            ],
+            [
+                btn(
+                    "Главное меню",
+                    "home",
+                    "🏠"
+                )
+            ]
         ])
     )
 
@@ -2234,16 +3070,26 @@ async def receive_emoji(message: Message, state: FSMContext):
 # ============================================
 
 @dp.message(Order.amount)
-async def input_amount(message: Message, state: FSMContext):
+async def input_amount(
+    message: Message,
+    state: FSMContext
+):
+
     raw = (message.text or "").strip()
 
     if not re.fullmatch(r"[0-9]{1,6}", raw):
-        await send(message.chat.id, "❌ Введите целое число.", back_kb())
+
+        await send(
+            message.chat.id,
+            "❌ Введите целое число.",
+            back_kb()
+        )
         return
 
     count = int(raw)
 
     if not MIN_STARS <= count <= MAX_STARS:
+
         await send(
             message.chat.id,
             "❌ Введите от 50 до 100 000 звёзд.",
@@ -2256,7 +3102,10 @@ async def input_amount(message: Message, state: FSMContext):
         amount=count * STAR_PRICE
     )
 
-    await ask_recipient(message.chat.id, state)
+    await ask_recipient(
+        message.chat.id,
+        state
+    )
 
 
 # ============================================
@@ -2264,22 +3113,41 @@ async def input_amount(message: Message, state: FSMContext):
 # ============================================
 
 @dp.message(Order.recipient)
-async def input_recipient(message: Message, state: FSMContext):
+async def input_recipient(
+    message: Message,
+    state: FSMContext
+):
+
     username = (message.text or "").strip()
+
     username = username.removeprefix("@")
 
-    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", username):
+    if not re.fullmatch(
+        r"[A-Za-z0-9_]{4,32}",
+        username
+    ):
+
         await send(
             message.chat.id,
+
             "❌ <b>Неверный формат</b>\n\n"
+
             "Введите Telegram-юзернейм.\n\n"
+
             "Пример: <code>@username</code>",
+
             back_kb()
         )
         return
 
-    await state.update_data(recipient=f"@{username}")
-    await show_confirm(message.chat.id, state)
+    await state.update_data(
+        recipient=f"@{username}"
+    )
+
+    await show_confirm(
+        message.chat.id,
+        state
+    )
 
 
 # ============================================
@@ -2288,16 +3156,21 @@ async def input_recipient(message: Message, state: FSMContext):
 
 @dp.message()
 async def unknown(message: Message):
+
     await send(
         message.chat.id,
+
         "💫 <b>Миллер Stars</b>\n\n"
+
         "Выберите интересующий вас раздел.",
+
         main_kb()
     )
 
 
 @dp.callback_query()
 async def expired(call: CallbackQuery):
+
     await call.answer(
         "Кнопка устарела. Отправьте /start.",
         show_alert=True
@@ -2309,13 +3182,28 @@ async def expired(call: CallbackQuery):
 # ============================================
 
 async def main():
-    logging.basicConfig(level=logging.INFO)
+
+    logging.basicConfig(
+        level=logging.INFO
+    )
 
     try:
+
         me = await bot.get_me()
 
         await bot.set_my_commands([
-            BotCommand(command="start", description="Главное меню")
+            BotCommand(
+                command="start",
+                description="Главное меню"
+            ),
+            BotCommand(
+                command="contest_setup",
+                description="Задать пост конкурса (админ)"
+            ),
+            BotCommand(
+                command="contest_send",
+                description="Разослать пост конкурса (админ)"
+            )
         ])
 
         print()
@@ -2329,7 +3217,6 @@ async def main():
         print(" Оплата: перевод на Сбер")
         print(f" Реквизиты: {SBER_PHONE}")
         print(f" Звёзды: покупка {money(STAR_COST)} / продажа {money(STAR_PRICE)}")
-        print(" Поддержка: через бота")
         print(" Бот запущен!")
         print("====================================")
         print()
@@ -2337,7 +3224,9 @@ async def main():
         await dp.start_polling(bot)
 
     finally:
+
         db.close()
+
         await bot.session.close()
 
 
