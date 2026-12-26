@@ -342,6 +342,10 @@ EMOJI_NAMES = {
     "🌟": "Звезда"
 }
 
+# Дополнительные иконки для всех разделов бота
+EMOJI_NAMES.update({'⚠️': 'Внимание', '✍️': 'Описание', '➕': 'Плюс', '🌐': 'Сайт', '🎟': 'Билеты', '👥': 'Пользователи', '💵': 'Деньги', '📄': 'Документ', '📉': 'Расходы', '📋': 'Список', '📌': 'Метка', '📢': 'Рассылка', '📤': 'Отправка', '📱': 'Телефон', '🔎': 'Поиск', '🔗': 'Ссылка', '🗑': 'Удаление', '🛠': 'В работе', '🤖': 'Бот', '🧩': 'Заявка'})
+
+
 
 def load_emojis():
     try:
@@ -477,6 +481,7 @@ class Payment(StatesGroup):
 
 
 class EmojiSetup(StatesGroup):
+    bulk = State()
     waiting = State()
 
 
@@ -3420,6 +3425,41 @@ async def choose_emoji(
             ]
         ])
     )
+
+
+@dp.message(Command("bulkemoji"))
+async def bulk_emoji_help(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    await state.set_state(EmojiSetup.bulk)
+    await message.answer("Отправьте одним сообщением строки вида: ⭐ [премиум-эмодзи]. "
+                         "Сначала обычный эмодзи из списка /emoji, затем кастомный из панели Telegram. "
+                         "Можно отправить несколько строк.")
+
+
+@dp.message(EmojiSetup.bulk)
+async def bulk_emoji_receive(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    text = message.text or ""
+    entities = message.entities or []
+    raw = text.encode("utf-16-le")
+    updated = 0
+    for entity in entities:
+        if entity.type != "custom_emoji" or not entity.custom_emoji_id:
+            continue
+        prefix = raw[:entity.offset * 2].decode("utf-16-le", errors="ignore")
+        line = prefix.rsplit("\n", 1)[-1].strip()
+        if line in EMOJI_NAMES:
+            EMOJIS[line] = str(entity.custom_emoji_id)
+            updated += 1
+    if updated:
+        save_emojis()
+        await state.clear()
+        await send(message.chat.id, f"✅ Сохранено: {updated}", emoji_keyboard())
+    else:
+        await message.answer("Не найдено пар. Пример: обычная ⭐, пробел и премиум-эмодзи.")
 
 
 @dp.message(Command("resetemoji"))
